@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch, type CSSProperties } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type CSSProperties } from 'vue';
 import type { Cover } from '../types';
+import { useCoverWallDrag } from '../composables/useCoverWallDrag';
 import AppIcon from './AppIcon.vue';
 
 const props = withDefaults(defineProps<{
@@ -20,19 +21,48 @@ const emit = defineEmits<{
   reset: [];
 }>();
 
+interface ColumnMotion {
+  id: number;
+  x: number;
+  worldColumn: number;
+  duration: number;
+  delay: number;
+  animation: Animation | null;
+}
+
+interface WallColumn {
+  id: number;
+  style: CSSProperties;
+  covers: Cover[];
+  columnRef: (element: unknown) => void;
+  trackRef: (element: unknown) => void;
+}
+
+const BUFFER_COLUMNS = 2;
+const SCENE_SCALE = 1.035;
+const phases = [0.12, 0.66, 0.32, 0.84, 0.49, 0.06, 0.72] as const;
 const wall = ref<HTMLElement | null>(null);
 const dimensions = ref({ width: 1600, height: 900 });
+const columns = shallowRef<WallColumn[]>([]);
+const motionColumns: ColumnMotion[] = [];
+const columnNodes = new Map<number, HTMLElement>();
+const trackNodes = new Map<number, HTMLElement>();
+let phasesToRestore = new Map<number, number>();
+let previousCovers: readonly Cover[] | undefined;
 let resizeObserver: ResizeObserver | undefined;
+
+function modulo(value: number, period: number) {
+  return ((value % period) + period) % period;
+}
 
 const layout = computed(() => {
   const { width, height } = dimensions.value;
   const columnCount = width >= 2300 ? 7 : width >= 1200 ? 6 : 5;
   const gap = Math.min(44, Math.max(18, Math.round(width * 0.022)));
-  // The extra canvas covers the edges exposed by the gentle perspective and rotation.
   const horizontalOverscan = Math.ceil(Math.max(68, width * 0.05, height * 0.055));
   const cardSize = Math.ceil((width + horizontalOverscan * 2 - gap * (columnCount - 1)) / columnCount);
   const pitch = cardSize + gap;
-  const verticalOverscan = Math.ceil(Math.max(pitch, width * 0.055));
+  const verticalOverscan = Math.ceil(Math.max(pitch * 1.5, width * 0.12, height * 0.12));
   const rowCount = Math.max(3, Math.ceil((height + verticalOverscan * 2) / pitch) + 1);
 
   return {
@@ -42,6 +72,7 @@ const layout = computed(() => {
     verticalOverscan,
     rowCount,
     pitch,
+    groupHeight: rowCount * pitch,
     planeWidth: cardSize * columnCount + gap * (columnCount - 1),
   };
 });
@@ -53,27 +84,146 @@ const wallStyle = computed<CSSProperties>(() => ({
   '--wall-plane-width': `${layout.value.planeWidth}px`,
 }));
 
-const phases = [0.12, 0.66, 0.32, 0.84, 0.49, 0.06, 0.72] as const;
+function writeColumnPosition(column: ColumnMotion) {
+  columnNodes.get(column.id)?.style.setProperty('--wall-column-x', `${column.x.toFixed(3)}px`);
+}
 
-const columns = computed(() => {
+function coversForColumn(worldColumn: number) {
   const source = props.covers;
   if (source.length === 0) return [];
+  const offset = modulo(Math.floor(worldColumn * source.length / layout.value.columnCount), source.length);
+  return Array.from({ length: layout.value.rowCount }, (_, row) => source[(row + offset) % source.length]!);
+}
 
-  const { columnCount, rowCount, pitch } = layout.value;
-  return Array.from({ length: columnCount }, (_, columnIndex) => {
-    const offset = Math.floor(columnIndex * source.length / columnCount);
-    const duration = (rowCount * pitch / 19) * (1 + (columnIndex % 3) * 0.065);
+function refreshAnimationReferences() {
+  for (const column of motionColumns) {
+    column.animation = trackNodes.get(column.id)?.getAnimations()[0] ?? null;
+  }
+}
 
+function applyPlaybackRate() {
+  refreshAnimationReferences();
+  const speed = Number.isFinite(props.speed) ? Math.min(3, Math.max(0.2, props.speed)) : 1;
+  for (const column of motionColumns) {
+    const animation = column.animation;
+    if (!animation) continue;
+    const phase = phasesToRestore.get(column.id);
+    if (phase !== undefined) animation.currentTime = column.delay + phase * column.duration;
+    animation.updatePlaybackRate(speed);
+    writeColumnPosition(column);
+  }
+  phasesToRestore.clear();
+}
+
+function moveColumns(screenDx: number, screenDy: number) {
+  const dx = screenDx / SCENE_SCALE;
+  const dy = screenDy / SCENE_SCALE;
+  const { pitch, columnCount, groupHeight } = layout.value;
+  const minimumX = -BUFFER_COLUMNS * pitch;
+  const span = motionColumns.length * pitch;
+  if (span === 0) return;
+  let changedColumns: WallColumn[] | undefined;
+
+  for (const column of motionColumns) {
+    if (dx !== 0) {
+      column.x += dx;
+      const wraps = Math.floor((column.x - minimumX) / span);
+      if (wraps !== 0) {
+        column.x -= wraps * span;
+        column.worldColumn = modulo(column.worldColumn - wraps * motionColumns.length, columnCount);
+        // Only the offscreen column changes images; visible tracks keep their own phase.
+        changedColumns ??= [...columns.value];
+        changedColumns[column.id] = {
+          ...changedColumns[column.id]!,
+          covers: coversForColumn(column.worldColumn),
+        };
+      }
+      writeColumnPosition(column);
+    }
+
+    const animation = column.animation;
+    const time = animation?.currentTime;
+    if (dy !== 0 && animation && typeof time === 'number' && Number.isFinite(time)) {
+      animation.currentTime = column.delay + modulo(
+        time - column.delay - dy * column.duration / groupHeight,
+        column.duration,
+      );
+    }
+  }
+
+  if (changedColumns) columns.value = changedColumns;
+}
+
+const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCoverWallDrag({
+  wall,
+  paused: () => props.paused,
+  canDrag: () => props.covers.length > 0,
+  onMove: moveColumns,
+  onStart: refreshAnimationReferences,
+});
+
+function resetColumns() {
+  const preservePhases = previousCovers === props.covers;
+  const nextPhases = new Map<number, number>();
+  if (preservePhases) {
+    for (const column of motionColumns) {
+      const time = column.animation?.currentTime;
+      if (typeof time === 'number' && Number.isFinite(time)) {
+        nextPhases.set(column.id, modulo(time - column.delay, column.duration) / column.duration);
+      }
+    }
+  }
+
+  cancelDrag();
+  previousCovers = props.covers;
+  phasesToRestore = nextPhases;
+  motionColumns.length = 0;
+  if (props.covers.length === 0) {
+    columns.value = [];
+    return;
+  }
+
+  const { columnCount, pitch, groupHeight } = layout.value;
+  columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, id) => {
+    const worldColumn = id - BUFFER_COLUMNS;
+    const duration = Math.round(groupHeight / 19 * (1 + (id % 3) * 0.065) * 1000);
+    const delay = -Math.round(duration * phases[id % phases.length]!);
+    const column: ColumnMotion = {
+      id,
+      x: worldColumn * pitch,
+      worldColumn,
+      duration,
+      delay,
+      animation: null,
+    };
+    motionColumns.push(column);
     return {
-      id: columnIndex,
+      id,
       style: {
-        '--column-duration': `${duration.toFixed(3)}s`,
-        '--column-delay': `${(-duration * phases[columnIndex]!).toFixed(3)}s`,
+        '--column-duration': `${duration}ms`,
+        '--column-delay': `${delay}ms`,
+        '--wall-column-initial-x': `${column.x}px`,
       } as CSSProperties,
-      covers: Array.from({ length: rowCount }, (_, rowIndex) => source[(rowIndex + offset) % source.length]!),
+      covers: coversForColumn(worldColumn),
+      columnRef: (element: unknown) => {
+        if (element instanceof HTMLElement) {
+          columnNodes.set(id, element);
+          const current = motionColumns[id];
+          if (current) writeColumnPosition(current);
+        } else {
+          columnNodes.delete(id);
+        }
+      },
+      trackRef: (element: unknown) => {
+        if (element instanceof HTMLElement) trackNodes.set(id, element);
+        else trackNodes.delete(id);
+      },
     };
   });
-});
+}
+
+watch([layout, () => props.covers], resetColumns, { immediate: true });
+watch([columns, () => props.speed], applyPlaybackRate, { flush: 'post' });
 
 function updateDimensions(width: number, height: number) {
   const roundedWidth = Math.round(width);
@@ -83,24 +233,9 @@ function updateDimensions(width: number, height: number) {
   dimensions.value = { width: roundedWidth, height: roundedHeight };
 }
 
-function applyPlaybackRate() {
-  const speed = Number.isFinite(props.speed) ? Math.min(3, Math.max(0.2, props.speed)) : 1;
-  for (const track of wall.value?.querySelectorAll<HTMLElement>('.cover-wall__track') ?? []) {
-    for (const animation of track.getAnimations()) animation.updatePlaybackRate(speed);
-  }
-}
-
-watch([columns, () => props.speed], applyPlaybackRate, { flush: 'post' });
-
-function keepPointerFocus(event: PointerEvent) {
-  // Pointer copies stay clickable without taking focus from the single keyboard picker.
-  event.preventDefault();
-}
-
 onMounted(() => {
   const element = wall.value;
   if (!element) return;
-
   updateDimensions(element.clientWidth, element.clientHeight);
   resizeObserver = new ResizeObserver((entries) => {
     const entry = entries[0];
@@ -112,6 +247,10 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   resizeObserver?.disconnect();
+  columnNodes.clear();
+  trackNodes.clear();
+  motionColumns.length = 0;
+  phasesToRestore.clear();
 });
 </script>
 
@@ -122,42 +261,52 @@ onBeforeUnmount(() => {
     :class="{ 'is-paused': paused, 'is-empty': covers.length === 0 }"
     :style="wallStyle"
     aria-label="封面漫游"
+    @pointerdown="onPointerDown"
+    @click.capture="onClickCapture"
+    @focusin="onFocusIn"
   >
     <!-- Both visual groups are pointer targets; assistive technology gets one choice per cover below. -->
-    <div v-if="covers.length" class="cover-wall__plane" aria-hidden="true">
-      <div v-for="column in columns" :key="column.id" class="cover-wall__column" :style="column.style">
-        <div class="cover-wall__track">
-          <div v-for="copy in 2" :key="copy" class="cover-wall__group">
-            <button
-              v-for="(cover, index) in column.covers"
-              :key="`${index}-${cover.id}`"
-              type="button"
-              class="cover-card"
-              :class="{ 'is-selected': cover.id === selectedId }"
-              tabindex="-1"
-              :aria-label="`选择封面：${cover.title}`"
-              @pointerdown="keepPointerFocus"
-              @click="emit('select', cover)"
-            >
-              <img
-                class="cover-card__image"
-                :src="cover.src"
-                :style="{ objectPosition: cover.objectPosition }"
-                :width="layout.cardSize"
-                :height="layout.cardSize"
-                alt=""
-                decoding="async"
-                :draggable="false"
+    <div v-if="covers.length" class="cover-wall__scene" aria-hidden="true">
+      <div class="cover-wall__plane">
+        <div
+          v-for="column in columns"
+          :key="column.id"
+          :ref="column.columnRef"
+          class="cover-wall__column"
+          :style="column.style"
+        >
+          <div :ref="column.trackRef" class="cover-wall__track">
+            <div v-for="copy in 2" :key="copy" class="cover-wall__group">
+              <button
+                v-for="(cover, index) in column.covers"
+                :key="`${index}-${cover.id}`"
+                type="button"
+                class="cover-card"
+                :class="{ 'is-selected': cover.id === selectedId }"
+                tabindex="-1"
+                :aria-label="`选择封面：${cover.title}`"
+                @click="emit('select', cover)"
               >
-              <span class="cover-card__shade" />
-              <span class="cover-card__caption">
-                <span class="cover-card__title">{{ cover.title }}</span>
-                <span class="cover-card__subtitle">{{ cover.subtitle }}</span>
-              </span>
-              <span class="cover-card__action">
-                <AppIcon :name="cover.id === selectedId ? 'check' : 'arrow-up-right'" :size="20" />
-              </span>
-            </button>
+                <img
+                  class="cover-card__image"
+                  :src="cover.src"
+                  :style="{ objectPosition: cover.objectPosition }"
+                  :width="layout.cardSize"
+                  :height="layout.cardSize"
+                  alt=""
+                  decoding="async"
+                  :draggable="false"
+                >
+                <span class="cover-card__shade" />
+                <span class="cover-card__caption">
+                  <span class="cover-card__title">{{ cover.title }}</span>
+                  <span class="cover-card__subtitle">{{ cover.subtitle }}</span>
+                </span>
+                <span class="cover-card__action">
+                  <AppIcon :name="cover.id === selectedId ? 'check' : 'arrow-up-right'" :size="20" />
+                </span>
+              </button>
+            </div>
           </div>
         </div>
       </div>
@@ -215,22 +364,39 @@ onBeforeUnmount(() => {
   color: #f3f0eb;
 }
 
-.cover-wall__plane {
+.cover-wall__scene {
   position: absolute;
   top: calc(var(--wall-overscan-y) * -1);
   left: 50%;
-  display: flex;
-  gap: var(--wall-gap);
   width: var(--wall-plane-width);
   height: calc(100% + var(--wall-overscan-y) * 2);
-  transform: translateX(-50%) perspective(2400px) rotateX(2deg) rotateY(-2deg) rotateZ(-2.5deg) scale(1.035);
+  transform: translateX(-50%) perspective(2400px) rotateX(calc(2deg + var(--wall-drag-rotate-x, 0deg))) rotateY(calc(-2deg + var(--wall-drag-rotate-y, 0deg))) rotateZ(-2.5deg) scale(1.035);
   transform-origin: center;
+  touch-action: none;
+  user-select: none;
+  cursor: grab;
+}
+
+.cover-wall__plane {
+  position: relative;
+  width: 100%;
+  height: 100%;
 }
 
 .cover-wall__column {
-  flex: 0 0 var(--wall-card-size);
+  position: absolute;
+  top: 0;
+  left: 0;
   width: var(--wall-card-size);
+  height: 100%;
   min-width: 0;
+  transform: translate3d(var(--wall-column-x, var(--wall-column-initial-x)), 0, 0);
+}
+
+.cover-wall.is-dragging,
+.cover-wall.is-dragging .cover-wall__scene,
+.cover-wall.is-dragging .cover-card {
+  cursor: grabbing;
 }
 
 .cover-wall__track {
@@ -264,7 +430,7 @@ onBeforeUnmount(() => {
   background: #211e1d;
   color: #fff;
   text-align: left;
-  cursor: pointer;
+  cursor: grab;
   user-select: none;
   -webkit-app-region: no-drag;
 }
@@ -374,6 +540,7 @@ onBeforeUnmount(() => {
 }
 
 .cover-wall.is-paused .cover-wall__track,
+.cover-wall.is-interacting .cover-wall__track,
 .cover-wall:focus-within .cover-wall__track {
   animation-play-state: paused;
 }

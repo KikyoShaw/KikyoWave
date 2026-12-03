@@ -7,10 +7,14 @@
 ## 界面操作
 
 - 封面墙自动缓慢流动；鼠标悬停时暂停所在列，点击封面更新底部信息。键盘 Tab 可浏览独立的封面选择入口。
+- 在封面墙按住鼠标左键，可横向、纵向或斜向连续拖动；拖动时暂停自动流动，松手后有短暂惯性和透视归稳，顶部导航及播放器保持固定。
+- 移动超过约 6px 才按拖动处理，拖动松手不会同时选择封面；普通单击和键盘选择保留。
 - 搜索支持演示标题、封面编号和标签；左侧按钮切换全部封面与收藏，收藏会保存在本机。
 - “尝新”重新打乱排列，“熟悉”优先展示收藏；“场景”切换暮色、深夜和森系氛围。
-- 右上角设置可暂停流动或调整速度；隐藏、最小化或系统启用减少动态效果时暂停动画。
+- 右上角设置可暂停流动或调整速度；隐藏、最小化或系统启用减少动态效果时暂停动画。关闭动效或启用减少动态效果时仍可直接拖动，但不产生惯性和附加倾斜。
 - 播放器的上一张、下一张及列表用于切换当前封面；音频播放尚未接入。
+
+拖动阈值、惯性衰减、速度和倾角上限集中在 `src/composables/useCoverWallDrag.ts` 顶部的具名常量中。缓冲列和循环布局由 `src/components/CoverWall.vue` 管理。
 
 12 张原图已经复制到项目内，运行时不再读取原 Downloads 目录。
 
@@ -25,7 +29,7 @@
 先进入工程目录，再执行依赖安装：
 
 ```powershell
-Set-Location "G:/KikyoDemo/KikyoShaw/wave-desktop"
+Set-Location "G:/KikyoDemo/KikyoShaw/KikyoWave"
 npm ci --ignore-scripts --no-audit --no-fund
 ```
 
@@ -34,7 +38,7 @@ npm ci --ignore-scripts --no-audit --no-fund
 浏览器预览开发界面：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run dev
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run dev
 ```
 
 开发地址固定为 `http://127.0.0.1:1420`。端口被占用时直接报错，不切换端口。浏览器中不提供原生窗口操作。
@@ -42,7 +46,7 @@ npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run dev
 启动 Tauri 桌面开发窗口：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run desktop
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run desktop
 ```
 
 `desktop` 等价于 `tauri dev`，会自动启动上述 Vite 服务。默认窗口为 1440 × 936，最小 960 × 640，居中显示，采用无系统标题栏的深色不透明窗口。
@@ -52,31 +56,31 @@ npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run desktop
 仅生成前端静态资源（命令包含 Vue / TypeScript 类型检查）：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run build
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run build
 ```
 
-产物目录：`G:/KikyoDemo/KikyoShaw/wave-desktop/dist`。构建后可预览静态资源：
+产物目录：`G:/KikyoDemo/KikyoShaw/KikyoWave/dist`。构建后可预览静态资源：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run preview
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run preview
 ```
 
 生成 Windows 桌面程序与 NSIS 安装包：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run desktop:build
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run desktop:build
 ```
 
-该命令自动执行前端编译和 Rust 编译；首次编译会下载 Rust crate 与打包所需工具。NSIS 安装包位于 `G:/KikyoDemo/KikyoShaw/wave-desktop/src-tauri/target/release/bundle/nsis`。
+该命令自动执行前端编译和 Rust 编译；首次编译会下载 Rust crate 与打包所需工具。NSIS 安装包位于 `G:/KikyoDemo/KikyoShaw/KikyoWave/src-tauri/target/release/bundle/nsis`。
 
-其他 Tauri CLI 操作可通过 `npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run tauri -- <command>` 调用。
+其他 Tauri CLI 操作可通过 `npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run tauri -- <command>` 调用。
 
 ## 图标与宿主
 
 `public/favicon.svg` 是本项目独立绘制的银色波形图标，也是桌面图标的生成源。重新生成 PNG / ICO：
 
 ```powershell
-npm --prefix "G:/KikyoDemo/KikyoShaw/wave-desktop" run tauri -- icon "G:/KikyoDemo/KikyoShaw/wave-desktop/public/favicon.svg" --output "G:/KikyoDemo/KikyoShaw/wave-desktop/src-tauri/icons"
+npm --prefix "G:/KikyoDemo/KikyoShaw/KikyoWave" run tauri -- icon "G:/KikyoDemo/KikyoShaw/KikyoWave/public/favicon.svg" --output "G:/KikyoDemo/KikyoShaw/KikyoWave/src-tauri/icons"
 ```
 
 宿主只使用 Tauri 默认 Builder，没有额外插件或业务命令。能力文件仅针对 `main` 窗口开放默认核心能力，以及关闭、最小化、最大化切换、标题栏拖动和窗口状态查询；默认核心能力提供事件订阅与取消。
