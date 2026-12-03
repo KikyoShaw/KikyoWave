@@ -74,7 +74,8 @@ function getColumnPhase(column: ColumnMotion, time: number) {
 }
 
 function getColumnTime(column: ColumnMotion, phase: number) {
-  return column.delay + modulo(column.flowSign * phase, 1) * column.duration;
+  // Keep seeks in a non-negative cycle without changing the visual phase.
+  return modulo(column.delay + column.flowSign * phase * column.duration, column.duration);
 }
 
 const layout = computed(() => {
@@ -499,6 +500,7 @@ onBeforeUnmount(() => {
   height: 100%;
   min-width: 0;
   transform: translate3d(var(--wall-column-x, var(--wall-column-initial-x)), 0, 0);
+  pointer-events: none;
 }
 
 .cover-wall.is-dragging,
@@ -509,6 +511,7 @@ onBeforeUnmount(() => {
 
 .cover-wall__track {
   width: 100%;
+  pointer-events: none;
   animation-name: cover-wall-flow;
   animation-duration: var(--column-duration);
   animation-delay: var(--column-delay);
@@ -523,6 +526,7 @@ onBeforeUnmount(() => {
   flex-direction: column;
   gap: var(--wall-gap);
   padding-bottom: var(--wall-gap);
+  pointer-events: none;
 }
 
 .cover-card {
@@ -535,12 +539,13 @@ onBeforeUnmount(() => {
   overflow: hidden;
   padding: 0;
   border: 0;
-  border-radius: 4px;
+  border-radius: 8px;
   background: #211e1d;
   color: #fff;
   text-align: left;
   cursor: grab;
   user-select: none;
+  pointer-events: auto;
   -webkit-app-region: no-drag;
 }
 
@@ -565,6 +570,7 @@ onBeforeUnmount(() => {
   height: 100%;
   object-fit: cover;
   opacity: 0.87;
+  pointer-events: none;
   transition: opacity 240ms ease, transform 360ms ease;
 }
 
@@ -682,7 +688,7 @@ onBeforeUnmount(() => {
   width: min(288px, 70vw, 52vh);
   height: auto;
   overflow: hidden;
-  border-radius: 4px;
+  border-radius: 8px;
   outline: 2px solid #f0dfc3;
   outline-offset: 5px;
   clip-path: none;
@@ -791,27 +797,27 @@ onBeforeUnmount(() => {
 }
 
 @media (hover: hover) {
-  .cover-wall:not(.is-interacting) .cover-wall__column:hover .cover-wall__track {
+  .cover-wall:not(.is-interacting) .cover-wall__column:has(.cover-card:hover) .cover-wall__track {
     animation-play-state: paused;
   }
 
-  .cover-card:hover .cover-card__image {
+  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__image {
     opacity: 1;
     transform: scale(1.025);
   }
 
-  .cover-card:hover .cover-card__shade,
-  .cover-card:hover .cover-card__caption,
-  .cover-card:hover .cover-card__action {
+  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__shade,
+  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__caption,
+  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__action {
     opacity: 1;
     transform: none;
   }
 
-  .cover-card:hover::after {
+  .cover-wall:not(.is-interacting) .cover-card:hover::after {
     border-color: rgb(255 255 255 / 29%);
   }
 
-  .cover-card.is-selected:hover::after {
+  .cover-wall:not(.is-interacting) .cover-card.is-selected:hover::after {
     border-color: rgb(244 231 205 / 88%);
   }
 
