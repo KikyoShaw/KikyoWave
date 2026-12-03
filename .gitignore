@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.local
+*.log
+*.tsbuildinfo
+src-tauri/target/
+src-tauri/gen/schemas/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
