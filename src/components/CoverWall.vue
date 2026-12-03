@@ -43,8 +43,9 @@ interface WallColumn {
 const BUFFER_COLUMNS = 2;
 const SCENE_SCALE = 1.035;
 const MIN_CARD_SIZE = 120;
-const MAX_CARD_SIZE = 400;
+const MAX_CARD_SIZE = 320;
 const DEFAULT_CARD_SIZE = 280;
+const CARD_GAP = 12;
 const WHEEL_SIZE_PER_PIXEL = 0.18;
 const WHEEL_LINE_PIXELS = 16;
 const phases = [0.12, 0.66, 0.32, 0.84, 0.49, 0.06, 0.72] as const;
@@ -61,6 +62,7 @@ let nextColumnId = 0;
 let pendingCardSize: number | null = null;
 let wheelFrameId: number | null = null;
 let resizeObserver: ResizeObserver | undefined;
+let hasMeasuredSize = false;
 
 function modulo(value: number, period: number) {
   return ((value % period) + period) % period;
@@ -78,7 +80,7 @@ function getColumnTime(column: ColumnMotion, phase: number) {
 const layout = computed(() => {
   const { width, height } = dimensions.value;
   const size = cardSize.value;
-  const gap = Math.min(44, Math.max(18, Math.round(width * 0.022)));
+  const gap = CARD_GAP;
   const horizontalOverscan = Math.ceil(Math.max(68, width * 0.05, height * 0.055));
   const pitch = size + gap;
   const columnCount = Math.ceil((width + horizontalOverscan * 2 + gap) / pitch);
@@ -193,6 +195,7 @@ const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCove
 });
 
 function resetColumns() {
+  if (!hasMeasuredSize) return;
   const previous = previousLayout;
   const next = layout.value;
   refreshAnimationReferences();
@@ -302,7 +305,8 @@ function updateDimensions(width: number, height: number) {
   const roundedWidth = Math.round(width);
   const roundedHeight = Math.round(height);
   if (roundedWidth <= 0 || roundedHeight <= 0) return;
-  if (dimensions.value.width === roundedWidth && dimensions.value.height === roundedHeight) return;
+  if (hasMeasuredSize && dimensions.value.width === roundedWidth && dimensions.value.height === roundedHeight) return;
+  hasMeasuredSize = true;
   dimensions.value = { width: roundedWidth, height: roundedHeight };
 }
 
@@ -531,7 +535,7 @@ onBeforeUnmount(() => {
   overflow: hidden;
   padding: 0;
   border: 0;
-  border-radius: clamp(16px, 1.05vw, 22px);
+  border-radius: 4px;
   background: #211e1d;
   color: #fff;
   text-align: left;
@@ -678,7 +682,7 @@ onBeforeUnmount(() => {
   width: min(288px, 70vw, 52vh);
   height: auto;
   overflow: hidden;
-  border-radius: 18px;
+  border-radius: 4px;
   outline: 2px solid #f0dfc3;
   outline-offset: 5px;
   clip-path: none;
