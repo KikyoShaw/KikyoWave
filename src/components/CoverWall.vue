@@ -25,6 +25,7 @@ interface ColumnMotion {
   id: number;
   x: number;
   worldColumn: number;
+  coverOffset: number;
   duration: number;
   delay: number;
   animation: Animation | null;
@@ -40,15 +41,24 @@ interface WallColumn {
 
 const BUFFER_COLUMNS = 2;
 const SCENE_SCALE = 1.035;
+const MIN_CARD_SIZE = 120;
+const MAX_CARD_SIZE = 400;
+const DEFAULT_CARD_SIZE = 280;
+const WHEEL_SIZE_PER_PIXEL = 0.18;
+const WHEEL_LINE_PIXELS = 16;
 const phases = [0.12, 0.66, 0.32, 0.84, 0.49, 0.06, 0.72] as const;
 const wall = ref<HTMLElement | null>(null);
+const cardSize = ref(Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, DEFAULT_CARD_SIZE)));
 const dimensions = ref({ width: 1600, height: 900 });
 const columns = shallowRef<WallColumn[]>([]);
 const motionColumns: ColumnMotion[] = [];
 const columnNodes = new Map<number, HTMLElement>();
 const trackNodes = new Map<number, HTMLElement>();
-let phasesToRestore = new Map<number, number>();
+const phasesToRestore = new Map<number, number>();
 let previousCovers: readonly Cover[] | undefined;
+let nextColumnId = 0;
+let pendingCardSize: number | null = null;
+let wheelFrameId: number | null = null;
 let resizeObserver: ResizeObserver | undefined;
 
 function modulo(value: number, period: number) {
@@ -57,25 +67,30 @@ function modulo(value: number, period: number) {
 
 const layout = computed(() => {
   const { width, height } = dimensions.value;
-  const columnCount = width >= 2300 ? 7 : width >= 1200 ? 6 : 5;
+  const size = cardSize.value;
   const gap = Math.min(44, Math.max(18, Math.round(width * 0.022)));
   const horizontalOverscan = Math.ceil(Math.max(68, width * 0.05, height * 0.055));
-  const cardSize = Math.ceil((width + horizontalOverscan * 2 - gap * (columnCount - 1)) / columnCount);
-  const pitch = cardSize + gap;
+  const pitch = size + gap;
+  const columnCount = Math.ceil((width + horizontalOverscan * 2 + gap) / pitch);
   const verticalOverscan = Math.ceil(Math.max(pitch * 1.5, width * 0.12, height * 0.12));
-  const rowCount = Math.max(3, Math.ceil((height + verticalOverscan * 2) / pitch) + 1);
+  const requiredRows = Math.max(3, Math.ceil((height + verticalOverscan * 2) / pitch) + 1);
+  // Keep the image sequence identical across the seam when zooming changes the loop height.
+  const sequenceLength = Math.max(1, props.covers.length);
+  const rowCount = Math.ceil(requiredRows / sequenceLength) * sequenceLength;
 
   return {
     columnCount,
-    cardSize,
+    cardSize: size,
     gap,
     verticalOverscan,
     rowCount,
     pitch,
     groupHeight: rowCount * pitch,
-    planeWidth: cardSize * columnCount + gap * (columnCount - 1),
+    planeWidth: columnCount * pitch - gap,
+    centerY: height / 2 + verticalOverscan,
   };
 });
+let previousLayout: typeof layout.value | undefined;
 
 const wallStyle = computed<CSSProperties>(() => ({
   '--wall-card-size': `${layout.value.cardSize}px`,
@@ -88,11 +103,10 @@ function writeColumnPosition(column: ColumnMotion) {
   columnNodes.get(column.id)?.style.setProperty('--wall-column-x', `${column.x.toFixed(3)}px`);
 }
 
-function coversForColumn(worldColumn: number) {
+function coversForOffset(coverOffset: number) {
   const source = props.covers;
   if (source.length === 0) return [];
-  const offset = modulo(Math.floor(worldColumn * source.length / layout.value.columnCount), source.length);
-  return Array.from({ length: layout.value.rowCount }, (_, row) => source[(row + offset) % source.length]!);
+  return Array.from({ length: layout.value.rowCount }, (_, row) => source[modulo(row + coverOffset, source.length)]!);
 }
 
 function refreshAnimationReferences() {
@@ -124,18 +138,19 @@ function moveColumns(screenDx: number, screenDy: number) {
   if (span === 0) return;
   let changedColumns: WallColumn[] | undefined;
 
-  for (const column of motionColumns) {
+  for (const [index, column] of motionColumns.entries()) {
     if (dx !== 0) {
       column.x += dx;
       const wraps = Math.floor((column.x - minimumX) / span);
       if (wraps !== 0) {
         column.x -= wraps * span;
         column.worldColumn = modulo(column.worldColumn - wraps * motionColumns.length, columnCount);
+        column.coverOffset = Math.floor(column.worldColumn * props.covers.length / columnCount);
         // Only the offscreen column changes images; visible tracks keep their own phase.
         changedColumns ??= [...columns.value];
-        changedColumns[column.id] = {
-          ...changedColumns[column.id]!,
-          covers: coversForColumn(column.worldColumn),
+        changedColumns[index] = {
+          ...changedColumns[index]!,
+          covers: coversForOffset(column.coverOffset),
         };
       }
       writeColumnPosition(column);
@@ -163,39 +178,76 @@ const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCove
 });
 
 function resetColumns() {
-  const preservePhases = previousCovers === props.covers;
-  const nextPhases = new Map<number, number>();
-  if (preservePhases) {
+  const previous = previousLayout;
+  const next = layout.value;
+  refreshAnimationReferences();
+  let anchor: ColumnMotion | undefined;
+  if (previousCovers === props.covers && previous) {
+    for (const column of motionColumns) {
+      if (!anchor || Math.abs(column.x + previous.cardSize / 2 - previous.planeWidth / 2)
+        < Math.abs(anchor.x + previous.cardSize / 2 - previous.planeWidth / 2)) anchor = column;
+    }
+  }
+  const reusable = new Map<number, { column: ColumnMotion; phase: number | undefined }>();
+  if (anchor && previous) {
     for (const column of motionColumns) {
       const time = column.animation?.currentTime;
-      if (typeof time === 'number' && Number.isFinite(time)) {
-        nextPhases.set(column.id, modulo(time - column.delay, column.duration) / column.duration);
-      }
+      const phase = typeof time === 'number' && Number.isFinite(time)
+        ? modulo(time - column.delay, column.duration) / column.duration
+        : phasesToRestore.get(column.id);
+      reusable.set(Math.round((column.x - anchor.x) / previous.pitch), { column, phase });
     }
   }
 
   cancelDrag();
   previousCovers = props.covers;
-  phasesToRestore = nextPhases;
+  previousLayout = next;
+  phasesToRestore.clear();
   motionColumns.length = 0;
   if (props.covers.length === 0) {
     columns.value = [];
     return;
   }
 
-  const { columnCount, pitch, groupHeight } = layout.value;
-  columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, id) => {
-    const worldColumn = id - BUFFER_COLUMNS;
+  const { columnCount, cardSize: size, pitch, groupHeight } = next;
+  // Retain the central column and its fractional horizontal offset when the grid changes size.
+  const anchorX = anchor && previous
+    ? next.planeWidth / 2 - size / 2
+      + (anchor.x + previous.cardSize / 2 - previous.planeWidth / 2) * pitch / previous.pitch
+    : 0;
+  const anchorWorldColumn = anchor?.worldColumn ?? 0;
+  const firstOffset = Math.ceil((-BUFFER_COLUMNS * pitch - anchorX) / pitch);
+  columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, index) => {
+    const offset = firstOffset + index;
+    const saved = reusable.get(offset);
+    const id = saved?.column.id ?? nextColumnId++;
+    const worldColumn = anchorWorldColumn + offset;
     const duration = Math.round(groupHeight / 19 * (1 + (id % 3) * 0.065) * 1000);
     const delay = -Math.round(duration * phases[id % phases.length]!);
-    const column: ColumnMotion = {
+    const column: ColumnMotion = saved?.column ?? {
       id,
-      x: worldColumn * pitch,
+      x: 0,
       worldColumn,
+      coverOffset: Math.floor(worldColumn * props.covers.length / columnCount),
       duration,
       delay,
       animation: null,
     };
+    if (saved?.phase !== undefined && previous) {
+      // Keep the cover under the vertical center, including when the loop gains or loses rows.
+      const centerRow = modulo(
+        (previous.centerY + saved.phase * previous.groupHeight) / previous.pitch,
+        previous.rowCount,
+      );
+      const removedRows = Math.floor(centerRow / next.rowCount) * next.rowCount;
+      column.coverOffset = modulo(column.coverOffset + removedRows, props.covers.length);
+      const phase = modulo((centerRow - removedRows) * pitch - next.centerY, groupHeight) / groupHeight;
+      phasesToRestore.set(id, phase);
+    }
+    column.x = anchorX + offset * pitch;
+    column.duration = duration;
+    column.delay = delay;
+    column.animation = null;
     motionColumns.push(column);
     return {
       id,
@@ -204,12 +256,11 @@ function resetColumns() {
         '--column-delay': `${delay}ms`,
         '--wall-column-initial-x': `${column.x}px`,
       } as CSSProperties,
-      covers: coversForColumn(worldColumn),
+      covers: coversForOffset(column.coverOffset),
       columnRef: (element: unknown) => {
         if (element instanceof HTMLElement) {
           columnNodes.set(id, element);
-          const current = motionColumns[id];
-          if (current) writeColumnPosition(current);
+          writeColumnPosition(column);
         } else {
           columnNodes.delete(id);
         }
@@ -233,9 +284,36 @@ function updateDimensions(width: number, height: number) {
   dimensions.value = { width: roundedWidth, height: roundedHeight };
 }
 
+function flushWheelSize() {
+  wheelFrameId = null;
+  const size = pendingCardSize;
+  pendingCardSize = null;
+  if (size !== null && size !== cardSize.value) cardSize.value = size;
+}
+
+function onWheel(event: WheelEvent) {
+  if (event.defaultPrevented || event.ctrlKey || event.metaKey || props.covers.length === 0) return;
+  const target = event.target;
+  if (!(target instanceof Element)) return;
+  const scene = target.closest('.cover-wall__scene');
+  if (!scene || !wall.value?.contains(scene)) return;
+  if (!Number.isFinite(event.deltaY) || event.deltaY === 0) return;
+
+  const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? WHEEL_LINE_PIXELS
+    : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? dimensions.value.height : 1;
+  event.preventDefault();
+  // Clamp every event, so reversing at either limit responds without accumulated overshoot.
+  const current = pendingCardSize ?? cardSize.value;
+  const size = Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, current - event.deltaY * unit * WHEEL_SIZE_PER_PIXEL));
+  if (size === current) return;
+  pendingCardSize = size;
+  if (wheelFrameId === null) wheelFrameId = window.requestAnimationFrame(flushWheelSize);
+}
+
 onMounted(() => {
   const element = wall.value;
   if (!element) return;
+  element.addEventListener('wheel', onWheel, { passive: false });
   updateDimensions(element.clientWidth, element.clientHeight);
   resizeObserver = new ResizeObserver((entries) => {
     const entry = entries[0];
@@ -246,6 +324,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  wall.value?.removeEventListener('wheel', onWheel);
+  if (wheelFrameId !== null) window.cancelAnimationFrame(wheelFrameId);
+  wheelFrameId = null;
+  pendingCardSize = null;
   resizeObserver?.disconnect();
   columnNodes.clear();
   trackNodes.clear();
@@ -540,8 +622,7 @@ onBeforeUnmount(() => {
 }
 
 .cover-wall.is-paused .cover-wall__track,
-.cover-wall.is-interacting .cover-wall__track,
-.cover-wall:focus-within .cover-wall__track {
+.cover-wall:not(.is-interacting):focus-within .cover-wall__track {
   animation-play-state: paused;
 }
 
@@ -683,7 +764,7 @@ onBeforeUnmount(() => {
 }
 
 @media (hover: hover) {
-  .cover-wall__column:hover .cover-wall__track {
+  .cover-wall:not(.is-interacting) .cover-wall__column:hover .cover-wall__track {
     animation-play-state: paused;
   }
 

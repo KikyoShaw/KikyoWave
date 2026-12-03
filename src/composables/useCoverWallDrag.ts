@@ -102,7 +102,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   function beginInteraction() {
     interacting = true;
     element?.classList.add('is-interacting');
-    // The caller caches animations only after their CSS playback has been paused.
+    // Cache the current animations after interaction removes the idle hover/focus pause.
     options.onStart();
   }
 
