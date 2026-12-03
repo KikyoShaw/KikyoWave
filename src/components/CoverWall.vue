@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type CSSProperties } from 'vue';
 import type { Cover } from '../types';
 import { useCoverWallDrag } from '../composables/useCoverWallDrag';
+import { COVER_WALL_VIEW, getCoverWallViewBounds } from '../utils/coverWallView';
 import AppIcon from './AppIcon.vue';
 
 const props = withDefaults(defineProps<{
@@ -41,9 +42,9 @@ interface WallColumn {
 }
 
 const BUFFER_COLUMNS = 2;
-const SCENE_SCALE = 1.035;
+const SCENE_SCALE = COVER_WALL_VIEW.scale;
 const MIN_CARD_SIZE = 120;
-const MAX_CARD_SIZE = 320;
+const MAX_CARD_SIZE = 360;
 const DEFAULT_CARD_SIZE = 280;
 const CARD_GAP = 12;
 const WHEEL_SIZE_PER_PIXEL = 0.18;
@@ -82,14 +83,15 @@ const layout = computed(() => {
   const { width, height } = dimensions.value;
   const size = cardSize.value;
   const gap = CARD_GAP;
-  const horizontalOverscan = Math.ceil(Math.max(68, width * 0.05, height * 0.055));
+  const view = getCoverWallViewBounds(width, height);
+  const horizontalOverscan = Math.ceil(Math.max(gap, view.halfWidth - width / 2 + gap));
   const pitch = size + gap;
   const columnCount = Math.ceil((width + horizontalOverscan * 2 + gap) / pitch);
-  const verticalOverscan = Math.ceil(Math.max(pitch * 1.5, width * 0.12, height * 0.12));
-  const requiredRows = Math.max(3, Math.ceil((height + verticalOverscan * 2) / pitch) + 1);
-  // Keep the image sequence identical across the seam when zooming changes the loop height.
-  const sequenceLength = Math.max(1, props.covers.length);
-  const rowCount = Math.ceil(requiredRows / sequenceLength) * sequenceLength;
+  const verticalOverscan = Math.ceil(Math.max(gap, view.halfHeight - height / 2 + gap));
+  const requiredRows = Math.ceil((height + verticalOverscan * 2) / pitch) + 1;
+  // One complete source sequence is a period; add only enough copies for the covered plane.
+  const rowCount = Math.max(1, props.covers.length);
+  const copyCount = Math.ceil(requiredRows / rowCount) + 1;
 
   return {
     columnCount,
@@ -97,7 +99,9 @@ const layout = computed(() => {
     gap,
     verticalOverscan,
     rowCount,
+    copyCount,
     pitch,
+    perspective: view.perspective,
     groupHeight: rowCount * pitch,
     planeWidth: columnCount * pitch - gap,
     centerY: height / 2 + verticalOverscan,
@@ -110,6 +114,11 @@ const wallStyle = computed<CSSProperties>(() => ({
   '--wall-gap': `${layout.value.gap}px`,
   '--wall-overscan-y': `${layout.value.verticalOverscan}px`,
   '--wall-plane-width': `${layout.value.planeWidth}px`,
+  '--wall-copy-count': layout.value.copyCount,
+  '--wall-perspective': `${layout.value.perspective}px`,
+  '--wall-base-rotate-x': `${COVER_WALL_VIEW.baseRotateX}deg`,
+  '--wall-base-rotate-y': `${COVER_WALL_VIEW.baseRotateY}deg`,
+  '--wall-scene-scale': SCENE_SCALE,
 }));
 
 function writeColumnPosition(column: ColumnMotion) {
@@ -233,7 +242,7 @@ function resetColumns() {
   const anchorX = anchor && previous
     ? next.planeWidth / 2 - size / 2
       + (anchor.x + previous.cardSize / 2 - previous.planeWidth / 2) * pitch / previous.pitch
-    : 0;
+    : (next.planeWidth - dimensions.value.width) / 2;
   const anchorWorldColumn = anchor?.worldColumn ?? 0;
   const anchorFlowSign = anchor?.flowSign ?? -1;
   const firstOffset = Math.ceil((-BUFFER_COLUMNS * pitch - anchorX) / pitch);
@@ -258,14 +267,12 @@ function resetColumns() {
       animation: null,
     };
     if (saved?.phase !== undefined && previous) {
-      // Keep the cover under the vertical center, including when the loop gains or loses rows.
+      // Keep the same source sequence and pitch fraction under the viewport center.
       const centerRow = modulo(
         (previous.centerY + saved.phase * previous.groupHeight) / previous.pitch,
         previous.rowCount,
       );
-      const removedRows = Math.floor(centerRow / next.rowCount) * next.rowCount;
-      column.coverOffset = modulo(column.coverOffset + removedRows, props.covers.length);
-      const phase = modulo((centerRow - removedRows) * pitch - next.centerY, groupHeight) / groupHeight;
+      const phase = modulo(centerRow * pitch - next.centerY, groupHeight) / groupHeight;
       phasesToRestore.set(id, phase);
     }
     column.x = anchorX + offset * pitch;
@@ -374,7 +381,7 @@ onBeforeUnmount(() => {
     @click.capture="onClickCapture"
     @focusin="onFocusIn"
   >
-    <!-- Both visual groups are pointer targets; assistive technology gets one choice per cover below. -->
+    <!-- Visual copies are pointer targets; assistive technology gets one choice per cover below. -->
     <div v-if="covers.length" class="cover-wall__scene" aria-hidden="true">
       <div class="cover-wall__plane">
         <div
@@ -385,7 +392,7 @@ onBeforeUnmount(() => {
           :style="column.style"
         >
           <div :ref="column.trackRef" class="cover-wall__track">
-            <div v-for="copy in 2" :key="copy" class="cover-wall__group">
+            <div v-for="copy in layout.copyCount" :key="copy" class="cover-wall__group">
               <button
                 v-for="(cover, index) in column.covers"
                 :key="`${index}-${cover.id}`"
@@ -479,7 +486,7 @@ onBeforeUnmount(() => {
   left: 50%;
   width: var(--wall-plane-width);
   height: calc(100% + var(--wall-overscan-y) * 2);
-  transform: translateX(-50%) perspective(2400px) rotateX(calc(2deg + var(--wall-drag-rotate-x, 0deg))) rotateY(calc(-2deg + var(--wall-drag-rotate-y, 0deg))) rotateZ(-2.5deg) scale(1.035);
+  transform: translateX(-50%) perspective(var(--wall-perspective)) rotateX(calc(var(--wall-base-rotate-x) + var(--wall-drag-rotate-x, 0deg))) rotateY(calc(var(--wall-base-rotate-y) + var(--wall-drag-rotate-y, 0deg))) rotateZ(var(--wall-drag-rotate-z, 0deg)) scale(var(--wall-scene-scale));
   transform-origin: center;
   touch-action: none;
   user-select: none;
@@ -844,6 +851,6 @@ onBeforeUnmount(() => {
 
 @keyframes cover-wall-flow {
   from { transform: translateY(0); }
-  to { transform: translateY(-50%); }
+  to { transform: translateY(calc(-100% / var(--wall-copy-count, 2))); }
 }
 </style>

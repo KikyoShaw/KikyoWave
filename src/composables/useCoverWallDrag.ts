@@ -1,4 +1,5 @@
 import { onBeforeUnmount, onMounted, watch, type Ref } from 'vue';
+import { COVER_WALL_VIEW } from '../utils/coverWallView';
 
 export interface CoverWallDragOptions {
   wall: Ref<HTMLElement | null>;
@@ -17,12 +18,18 @@ const MAX_SPEED_PX_MS = 2;
 const MIN_INERTIA_SPEED_PX_MS = 0.02;
 const INERTIA_DURATION_MS = 180;
 const INERTIA_DECAY_MS = 60;
-const MAX_ROTATE_X_DEG = 5;
-const MAX_ROTATE_Y_DEG = 8;
-const MAX_TILT_SPEED_PX_MS = 1.2;
+const TILT_DISTANCE_RATIO = 0.35;
 const TILT_FOLLOW_MS = 45;
-const TILT_SETTLE_MS = 60;
 const TILT_EPSILON_DEG = 0.02;
+
+function clampAngle(value: number, limit: number) {
+  return Math.max(-limit, Math.min(limit, value));
+}
+
+function followAngle(value: number, target: number, factor: number) {
+  const next = value + (target - value) * factor;
+  return Math.abs(target - next) < TILT_EPSILON_DEG ? target : next;
+}
 
 export function useCoverWallDrag(options: CoverWallDragOptions): {
   onPointerDown: (event: PointerEvent) => void;
@@ -49,6 +56,12 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   let velocityY = 0;
   let rotateX = 0;
   let rotateY = 0;
+  let targetRotateX = 0;
+  let targetRotateY = 0;
+  let startRotateX = 0;
+  let startRotateY = 0;
+  let tiltWidth = 1;
+  let tiltHeight = 1;
   let inertiaRemaining = 0;
   let frameId: number | null = null;
   let lastFrameTime = 0;
@@ -79,6 +92,21 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     }
   }
 
+  function writeTilt(root: HTMLElement | null = options.wall.value) {
+    const roll = rotateX / COVER_WALL_VIEW.maxRotateX
+      * rotateY / COVER_WALL_VIEW.maxRotateY * COVER_WALL_VIEW.maxFlowRoll;
+    root?.style.setProperty('--wall-drag-rotate-x', `${rotateX.toFixed(3)}deg`);
+    root?.style.setProperty('--wall-drag-rotate-y', `${rotateY.toFixed(3)}deg`);
+    root?.style.setProperty('--wall-drag-rotate-z', `${roll.toFixed(3)}deg`);
+  }
+
+  function clearTilt(root: HTMLElement | null) {
+    root?.style.removeProperty('--wall-drag-rotate-x');
+    root?.style.removeProperty('--wall-drag-rotate-y');
+    root?.style.removeProperty('--wall-drag-rotate-z');
+  }
+
+  // Stop transient input and inertia without discarding the current viewing pose.
   function cancel() {
     if (!mounted) return;
     if (dragging) suppressClick = true;
@@ -90,12 +118,13 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     stopFrame();
     pendingX = pendingY = 0;
     velocityX = velocityY = 0;
-    rotateX = rotateY = 0;
+    targetRotateX = rotateX;
+    targetRotateY = rotateY;
+    startRotateX = startRotateY = 0;
+    tiltWidth = tiltHeight = 1;
     inertiaRemaining = 0;
     interacting = false;
     element?.classList.remove('is-interacting', 'is-dragging');
-    element?.style.removeProperty('--wall-drag-rotate-x');
-    element?.style.removeProperty('--wall-drag-rotate-y');
     element = null;
   }
 
@@ -113,9 +142,28 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     if (dx !== 0 || dy !== 0) options.onMove(dx, dy);
   }
 
-  function writeTilt() {
-    element?.style.setProperty('--wall-drag-rotate-x', `${rotateX.toFixed(3)}deg`);
-    element?.style.setProperty('--wall-drag-rotate-y', `${rotateY.toFixed(3)}deg`);
+  function updateTiltTarget() {
+    if (!motionEnabled()) return;
+    targetRotateX = clampAngle(
+      startRotateX + (lastY - startY) / tiltHeight * COVER_WALL_VIEW.maxRotateX,
+      COVER_WALL_VIEW.maxRotateX,
+    );
+    targetRotateY = clampAngle(
+      startRotateY - (lastX - startX) / tiltWidth * COVER_WALL_VIEW.maxRotateY,
+      COVER_WALL_VIEW.maxRotateY,
+    );
+  }
+
+  function hasPendingTilt() {
+    return rotateX !== targetRotateX || rotateY !== targetRotateY;
+  }
+
+  function advanceTilt(dt: number) {
+    const follow = 1 - Math.exp(-dt / TILT_FOLLOW_MS);
+    rotateX = followAngle(rotateX, targetRotateX, follow);
+    rotateY = followAngle(rotateY, targetRotateY, follow);
+    writeTilt();
+    return hasPendingTilt();
   }
 
   function requestFrame() {
@@ -134,15 +182,9 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     if (activePointerId !== null) {
       flushMovement();
       if (element !== root || !interacting) return;
-      if (motionEnabled()) {
-        const follow = 1 - Math.exp(-dt / TILT_FOLLOW_MS);
-        const targetX = Math.max(-1, Math.min(1, -velocityY / MAX_TILT_SPEED_PX_MS)) * MAX_ROTATE_X_DEG;
-        const targetY = Math.max(-1, Math.min(1, velocityX / MAX_TILT_SPEED_PX_MS)) * MAX_ROTATE_Y_DEG;
-        rotateX += (targetX - rotateX) * follow;
-        rotateY += (targetY - rotateY) * follow;
-        writeTilt();
-      }
-      // Further pointer input schedules the next frame; an idle hold has no loop.
+      const following = dragging && motionEnabled() && advanceTilt(dt);
+      if (following) requestFrame();
+      else lastFrameTime = 0;
       return;
     }
 
@@ -165,13 +207,8 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
       if (element !== root || !interacting) return;
     }
 
-    const settle = Math.exp(-dt / TILT_SETTLE_MS);
-    rotateX *= settle;
-    rotateY *= settle;
-    if (Math.abs(rotateX) < TILT_EPSILON_DEG) rotateX = 0;
-    if (Math.abs(rotateY) < TILT_EPSILON_DEG) rotateY = 0;
-    writeTilt();
-    if (inertiaRemaining > 0 || rotateX !== 0 || rotateY !== 0) requestFrame();
+    const following = advanceTilt(dt);
+    if (inertiaRemaining > 0 || following) requestFrame();
     else cancel();
   }
 
@@ -215,6 +252,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
       pendingX += dx;
       pendingY += dy;
     }
+    updateTiltTarget();
     return true;
   }
 
@@ -233,7 +271,6 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     const root = element;
     const wasDragging = dragging;
     if (wasDragging) trackPointer(event);
-    // A normal release must not be mistaken for unexpected capture loss.
     activePointerId = null;
     dragging = false;
     removePointerListeners();
@@ -260,7 +297,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
       velocityX = velocityY = 0;
     }
     lastFrameTime = now;
-    if (inertiaRemaining > 0 || rotateX !== 0 || rotateY !== 0) requestFrame();
+    if (inertiaRemaining > 0 || hasPendingTilt()) requestFrame();
     else cancel();
   }
 
@@ -269,7 +306,6 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   }
 
   function onLostPointerCapture(event: PointerEvent) {
-    // Ignore a descendant's implicit capture being transferred to the wall.
     if (event.target === element && event.pointerId === activePointerId) cancel();
   }
 
@@ -290,16 +326,21 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     inertiaRemaining = 0;
     velocityX = velocityY = 0;
     pendingX = pendingY = 0;
+    targetRotateX = rotateX;
+    targetRotateY = rotateY;
     element = root;
     activePointerId = event.pointerId;
     startX = lastX = event.clientX;
     startY = lastY = event.clientY;
+    startRotateX = rotateX;
+    startRotateY = rotateY;
+    tiltWidth = Math.max(1, root.clientWidth * TILT_DISTANCE_RATIO);
+    tiltHeight = Math.max(1, root.clientHeight * TILT_DISTANCE_RATIO);
     lastMotionTime = performance.now();
     window.addEventListener('pointermove', onPointerMove, { capture: true, passive: false });
     window.addEventListener('pointerup', onPointerUp, true);
     window.addEventListener('pointercancel', onPointerCancel, true);
     root.addEventListener('lostpointercapture', onLostPointerCapture);
-    // Preserve the current angle when another press takes over inertia or settling.
     if (takingOver) beginInteraction();
   }
 
@@ -328,7 +369,14 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   watch(
     [options.paused, options.canDrag, options.wall],
     ([paused, canDrag, root], [wasPaused, , previousRoot]) => {
-      if (mounted && ((paused && !wasPaused) || !canDrag || root !== previousRoot)) cancel();
+      if (!mounted) return;
+      if (root !== previousRoot) {
+        cancel();
+        clearTilt(previousRoot);
+        writeTilt(root);
+      } else if ((paused && !wasPaused) || !canDrag) {
+        cancel();
+      }
     },
     { flush: 'sync' },
   );
@@ -340,11 +388,13 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     motionQuery.addEventListener('change', onMotionChange);
     window.addEventListener('blur', cancel);
     document.addEventListener('visibilitychange', onVisibilityChange);
+    writeTilt();
   });
 
   onBeforeUnmount(() => {
     if (!mounted) return;
     cancel();
+    clearTilt(options.wall.value);
     mounted = false;
     motionQuery?.removeEventListener('change', onMotionChange);
     motionQuery = null;
