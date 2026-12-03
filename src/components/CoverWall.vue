@@ -25,6 +25,7 @@ interface ColumnMotion {
   id: number;
   x: number;
   worldColumn: number;
+  flowSign: 1 | -1;
   coverOffset: number;
   duration: number;
   delay: number;
@@ -63,6 +64,15 @@ let resizeObserver: ResizeObserver | undefined;
 
 function modulo(value: number, period: number) {
   return ((value % period) + period) % period;
+}
+
+// Visual phases measure upward displacement for both normal/up and reverse/down tracks.
+function getColumnPhase(column: ColumnMotion, time: number) {
+  return modulo(column.flowSign * (time - column.delay), column.duration) / column.duration;
+}
+
+function getColumnTime(column: ColumnMotion, phase: number) {
+  return column.delay + modulo(column.flowSign * phase, 1) * column.duration;
 }
 
 const layout = computed(() => {
@@ -122,7 +132,7 @@ function applyPlaybackRate() {
     const animation = column.animation;
     if (!animation) continue;
     const phase = phasesToRestore.get(column.id);
-    if (phase !== undefined) animation.currentTime = column.delay + phase * column.duration;
+    if (phase !== undefined) animation.currentTime = getColumnTime(column, phase);
     animation.updatePlaybackRate(speed);
     writeColumnPosition(column);
   }
@@ -146,10 +156,17 @@ function moveColumns(screenDx: number, screenDy: number) {
         column.x -= wraps * span;
         column.worldColumn = modulo(column.worldColumn - wraps * motionColumns.length, columnCount);
         column.coverOffset = Math.floor(column.worldColumn * props.covers.length / columnCount);
-        // Only the offscreen column changes images; visible tracks keep their own phase.
+        if (modulo(wraps * motionColumns.length, 2) !== 0) {
+          column.flowSign = column.flowSign === 1 ? -1 : 1;
+        }
+        // Only the offscreen column changes images and direction; visible tracks keep their own phase.
         changedColumns ??= [...columns.value];
         changedColumns[index] = {
           ...changedColumns[index]!,
+          style: {
+            ...changedColumns[index]!.style,
+            '--column-direction': column.flowSign === 1 ? 'normal' : 'reverse',
+          },
           covers: coversForOffset(column.coverOffset),
         };
       }
@@ -159,10 +176,8 @@ function moveColumns(screenDx: number, screenDy: number) {
     const animation = column.animation;
     const time = animation?.currentTime;
     if (dy !== 0 && animation && typeof time === 'number' && Number.isFinite(time)) {
-      animation.currentTime = column.delay + modulo(
-        time - column.delay - dy * column.duration / groupHeight,
-        column.duration,
-      );
+      const phase = modulo(getColumnPhase(column, time) - dy / groupHeight, 1);
+      animation.currentTime = getColumnTime(column, phase);
     }
   }
 
@@ -193,7 +208,7 @@ function resetColumns() {
     for (const column of motionColumns) {
       const time = column.animation?.currentTime;
       const phase = typeof time === 'number' && Number.isFinite(time)
-        ? modulo(time - column.delay, column.duration) / column.duration
+        ? getColumnPhase(column, time)
         : phasesToRestore.get(column.id);
       reusable.set(Math.round((column.x - anchor.x) / previous.pitch), { column, phase });
     }
@@ -216,18 +231,23 @@ function resetColumns() {
       + (anchor.x + previous.cardSize / 2 - previous.planeWidth / 2) * pitch / previous.pitch
     : 0;
   const anchorWorldColumn = anchor?.worldColumn ?? 0;
+  const anchorFlowSign = anchor?.flowSign ?? -1;
   const firstOffset = Math.ceil((-BUFFER_COLUMNS * pitch - anchorX) / pitch);
   columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, index) => {
     const offset = firstOffset + index;
     const saved = reusable.get(offset);
     const id = saved?.column.id ?? nextColumnId++;
     const worldColumn = anchorWorldColumn + offset;
+    const flowSign: ColumnMotion['flowSign'] = modulo(offset, 2) === 0
+      ? anchorFlowSign
+      : anchorFlowSign === 1 ? -1 : 1;
     const duration = Math.round(groupHeight / 19 * (1 + (id % 3) * 0.065) * 1000);
     const delay = -Math.round(duration * phases[id % phases.length]!);
     const column: ColumnMotion = saved?.column ?? {
       id,
       x: 0,
       worldColumn,
+      flowSign,
       coverOffset: Math.floor(worldColumn * props.covers.length / columnCount),
       duration,
       delay,
@@ -245,6 +265,7 @@ function resetColumns() {
       phasesToRestore.set(id, phase);
     }
     column.x = anchorX + offset * pitch;
+    column.flowSign = flowSign;
     column.duration = duration;
     column.delay = delay;
     column.animation = null;
@@ -254,6 +275,7 @@ function resetColumns() {
       style: {
         '--column-duration': `${duration}ms`,
         '--column-delay': `${delay}ms`,
+        '--column-direction': flowSign === 1 ? 'normal' : 'reverse',
         '--wall-column-initial-x': `${column.x}px`,
       } as CSSProperties,
       covers: coversForOffset(column.coverOffset),
@@ -486,6 +508,7 @@ onBeforeUnmount(() => {
   animation-name: cover-wall-flow;
   animation-duration: var(--column-duration);
   animation-delay: var(--column-delay);
+  animation-direction: var(--column-direction, normal);
   animation-timing-function: linear;
   animation-iteration-count: infinite;
 }
