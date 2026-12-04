@@ -18,17 +18,16 @@ interface ColumnGeometry {
   x: number;
   width: number;
   trackY: number;
+  focused: boolean;
+  track: HTMLElement;
   groupHeight: number;
   groups: HTMLElement[];
+  cardsByGroup: HTMLElement[][];
   rows: RowGeometry[];
+  rowsBySource: Map<string, RowGeometry>;
 }
 
-interface ColumnSnapshot {
-  x: number;
-  width: number;
-  trackY: number;
-  groupHeight: number;
-  rows: Map<string, RowGeometry>;
+interface ColumnSnapshot extends ColumnGeometry {
   cards: Set<HTMLElement>;
   clickedRow?: { source: string; cycle: number };
 }
@@ -83,28 +82,54 @@ function sceneTransform(pose: CameraPose, perspective: number) {
   return `translateX(-50%) perspective(${perspective}px) rotateX(${pose.rotateX}deg) rotateY(${pose.rotateY}deg) rotateZ(${pose.rotateZ}deg) scale(${pose.scale})`;
 }
 
-function columnGeometry(column: HTMLElement): ColumnGeometry | null {
-  const track = column.querySelector<HTMLElement>('.cover-wall__track');
-  const groups = track ? Array.from(track.querySelectorAll<HTMLElement>('.cover-wall__group')) : [];
+function columnGeometry(column: HTMLElement, previous?: ColumnSnapshot): ColumnGeometry | null {
+  const track = previous?.track.parentElement === column
+    ? previous.track
+    : column.querySelector<HTMLElement>('.cover-wall__track');
+  if (!track) return null;
+  // Source/size changes cancel the snapshot; only unchanged repeated nodes are reused here.
+  const reuseNodes = previous?.track === track
+    && previous.groups.length === track.childElementCount
+    && previous.groups.every((group, index) => track.children[index] === group
+      && group.childElementCount === previous.cardsByGroup[index]!.length);
+  const groups = reuseNodes
+    ? previous.groups
+    : Array.from(track.querySelectorAll<HTMLElement>('.cover-wall__group'));
   const firstGroup = groups[0];
-  if (!track || !firstGroup) return null;
-  const groupHeight = firstGroup.offsetHeight;
+  if (!firstGroup) return null;
   const width = column.offsetWidth;
-  if (groupHeight <= 0 || width <= 0) return null;
+  if (width <= 0) return null;
+  const focused = column.classList.contains('is-focus-column');
   const style = getComputedStyle(column);
   const x = column.offsetLeft + customNumber(style, '--wall-column-x',
     customNumber(style, '--wall-column-initial-x', 0));
   const transform = getComputedStyle(track).transform;
-  // Reading the actual matrix also handles reverse animation at either cycle endpoint.
+  // Position and scrolling phase remain live even when the local row layout is unchanged.
   const trackY = transform === 'none' ? 0 : new DOMMatrix(transform).m42;
-  const rows = Array.from(firstGroup.querySelectorAll<HTMLElement>('.cover-card'), card => ({
-    source: card.querySelector<HTMLImageElement>('img')?.src ?? '',
-    // The group and card share an offsetParent; subtract the repeated group's layout offset.
-    offset: card.offsetTop - firstGroup.offsetTop,
-    height: card.offsetHeight,
-  }));
   if (!Number.isFinite(x) || !Number.isFinite(trackY)) return null;
-  return { x, width, trackY, groupHeight, groups, rows };
+  const cardsByGroup = reuseNodes
+    ? previous.cardsByGroup
+    : groups.map(group => Array.from(group.querySelectorAll<HTMLElement>('.cover-card')));
+  // Both focus endpoints are remeasured: switching the enlarged row can preserve the width.
+  const reuseRows = reuseNodes && !previous.focused && !focused && previous.width === width;
+  const groupHeight = reuseRows ? previous.groupHeight : firstGroup.offsetHeight;
+  if (groupHeight <= 0) return null;
+  let rows: RowGeometry[];
+  let rowsBySource: Map<string, RowGeometry>;
+  if (reuseRows) {
+    rows = previous.rows;
+    rowsBySource = previous.rowsBySource;
+  } else {
+    const groupOffset = firstGroup.offsetTop;
+    rows = cardsByGroup[0]!.map(card => ({
+      source: card.querySelector<HTMLImageElement>('img')?.src ?? '',
+      // The group and card share an offsetParent; subtract the repeated group's layout offset.
+      offset: card.offsetTop - groupOffset,
+      height: card.offsetHeight,
+    }));
+    rowsBySource = new Map(rows.filter(row => row.source).map(row => [row.source, row]));
+  }
+  return { x, width, trackY, focused, track, groupHeight, groups, cardsByGroup, rows, rowsBySource };
 }
 
 function intersects(start: number, end: number, minimum: number, maximum: number) {
@@ -166,12 +191,8 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
         ? clickedCard.closest<HTMLElement>('.cover-wall__group') : null;
       const clickedCycle = clickedGroup ? geometry.groups.indexOf(clickedGroup) : -1;
       snapshot.columns.set(column, {
-        x: geometry.x,
-        width: geometry.width,
-        trackY: geometry.trackY,
-        groupHeight: geometry.groupHeight,
-        rows: new Map(geometry.rows.filter(row => row.source).map(row => [row.source, row])),
-        cards: new Set(column.querySelectorAll<HTMLElement>('.cover-card')),
+        ...geometry,
+        cards: new Set(geometry.cardsByGroup.flat()),
         clickedRow: clickedCycle >= 0 ? {
           source: clickedCard?.querySelector<HTMLImageElement>('img')?.src ?? '',
           cycle: clickedCycle,
@@ -216,7 +237,7 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
     // Finish every geometry read before starting WAAPI effects on any element.
     for (const [column, previous] of snapshot.columns) {
       if (!scene.contains(column)) continue;
-      const next = columnGeometry(column);
+      const next = columnGeometry(column, previous);
       if (!next) continue;
       const oldX = previous.x + centerShift;
       if (!intersects(Math.min(oldX, next.x), Math.max(oldX + previous.width, next.x + next.width),
@@ -236,7 +257,7 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
       let anchorGroup = 0;
       let anchorDistance = Infinity;
       for (const row of next.rows) {
-        if (!previous.rows.has(row.source)) continue;
+        if (!previous.rowsBySource.has(row.source)) continue;
         if (previous.clickedRow && row.source !== previous.clickedRow.source) continue;
         const group = Math.round((centerY - next.trackY - row.offset - row.height / 2) / next.groupHeight);
         const y = next.trackY + group * next.groupHeight + row.offset + row.height / 2;
@@ -247,21 +268,21 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
           anchorDistance = distance;
         }
       }
-      const oldAnchor = anchorRow && previous.rows.get(anchorRow.source);
+      const oldAnchor = anchorRow && previous.rowsBySource.get(anchorRow.source);
       const oldAnchorGroup = previous.clickedRow?.cycle ?? (oldAnchor
         ? Math.round((centerY - previous.trackY - oldAnchor.offset - oldAnchor.height / 2) / previous.groupHeight)
         : anchorGroup);
       const cycleShift = oldAnchorGroup - anchorGroup;
-      for (const [groupIndex, group] of next.groups.entries()) {
+      for (const [groupIndex] of next.groups.entries()) {
         const groupY = next.trackY + groupIndex * next.groupHeight;
         const oldGroupY = previous.trackY + (groupIndex + cycleShift) * previous.groupHeight;
         if (!intersects(Math.min(groupY, oldGroupY),
           Math.max(groupY + next.groupHeight, oldGroupY + previous.groupHeight), minimumY, maximumY)) continue;
-        const cards = group.querySelectorAll<HTMLElement>('.cover-card');
+        const cards = next.cardsByGroup[groupIndex]!;
         for (const [rowIndex, card] of cards.entries()) {
           if (!previous.cards.has(card)) continue;
           const row = next.rows[rowIndex];
-          const oldRow = row && previous.rows.get(row.source);
+          const oldRow = row && previous.rowsBySource.get(row.source);
           if (!row || !oldRow || row.height <= 0 || oldRow.height <= 0) continue;
           const newY = groupY + row.offset;
           const oldY = oldGroupY + oldRow.offset;
