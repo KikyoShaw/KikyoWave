@@ -4,6 +4,7 @@ import type { Cover } from '../types';
 import { useCoverWallDrag } from '../composables/useCoverWallDrag';
 import { useCoverWallTransition } from '../composables/useCoverWallTransition';
 import { COVER_WALL_VIEW, getCoverWallViewBounds } from '../utils/coverWallView';
+import CoverWallGroup from './CoverWallGroup.vue';
 import AppIcon from './AppIcon.vue';
 
 const props = withDefaults(defineProps<{
@@ -43,9 +44,7 @@ interface ColumnMotion {
 
 interface WallColumn {
   id: number;
-  size: number;
   copyCount: number;
-  heights: readonly number[];
   style: CSSProperties;
   covers: readonly Cover[];
   columnRef: (element: unknown) => void;
@@ -154,6 +153,7 @@ let previousLayout: typeof layout.value | undefined;
 
 const wallStyle = computed<CSSProperties>(() => ({
   '--wall-card-size': `${layout.value.cardSize}px`,
+  '--wall-focus-scale': FOCUS_CARD_SCALE,
   '--wall-gap': `${layout.value.gap}px`,
   '--wall-overscan-y': `${layout.value.verticalOverscan}px`,
   '--wall-plane-width': `${layout.value.planeWidth}px`,
@@ -167,10 +167,14 @@ function writeColumnPosition(column: ColumnMotion) {
   columnNodes.get(column.id)?.style.setProperty('--wall-column-x', `${column.x.toFixed(3)}px`);
 }
 
-function coversForOffset(coverOffset: number) {
+function coversForOffset(coverOffset: number, previous?: readonly Cover[]): readonly Cover[] {
   const source = props.covers;
   if (source.length === 0) return [];
-  return Array.from({ length: layout.value.rowCount }, (_, row) => source[modulo(row + coverOffset, source.length)]!);
+  const rowCount = layout.value.rowCount;
+  if (previous && previous.length === rowCount && previous.every((cover, row) => cover === source[modulo(row + coverOffset, source.length)])) {
+    return previous;
+  }
+  return Array.from({ length: rowCount }, (_, row) => source[modulo(row + coverOffset, source.length)]!);
 }
 
 function refreshAnimationReferences(targets: Iterable<ColumnMotion> = motionColumns) {
@@ -243,7 +247,7 @@ function moveColumns(screenDx: number, screenDy: number) {
             ...changedColumns[index]!.style,
             '--column-direction': column.flowSign === 1 ? 'normal' : 'reverse',
           },
-          covers: coversForOffset(column.coverOffset),
+          covers: coversForOffset(column.coverOffset, columns.value[index]?.covers),
         };
       }
       writeColumnPosition(column);
@@ -356,6 +360,7 @@ function resetColumns() {
     exitFocus();
     return;
   }
+  const previousColumns = new Map(columns.value.map(column => [column.id, column]));
   const reusable = new Map<number, {
     column: ColumnMotion;
     position: RowPosition | undefined;
@@ -407,12 +412,13 @@ function resetColumns() {
     const offset = firstOffset + index;
     const saved = reusable.get(offset);
     const id = saved?.column.id ?? nextColumnId++;
+    const previousColumn = previousColumns.get(id);
     const isFocused = id === focus?.columnId;
     const size = isFocused ? next.focusSize : baseSize;
     const columnPitch = size + gap;
     const worldColumn = anchorWorldColumn + offset;
     const coverOffset = saved?.column.coverOffset ?? Math.floor(worldColumn * props.covers.length / columnCount);
-    const covers = coversForOffset(coverOffset);
+    const covers = coversForOffset(coverOffset, previousColumn?.covers);
     const heights: readonly number[] = isFocused
       ? covers.map(cover => cover.id === focus?.coverId ? size : baseSize)
       : baseHeights;
@@ -475,11 +481,9 @@ function resetColumns() {
     writeColumnPosition(column);
     return {
       id,
-      size,
       copyCount,
-      heights,
       style: {
-        '--wall-card-size': `${size}px`,
+        '--wall-column-size': `${size}px`,
         '--wall-copy-count': copyCount,
         '--column-duration': `${duration}ms`,
         '--column-delay': `${delay}ms`,
@@ -487,17 +491,17 @@ function resetColumns() {
         '--wall-column-initial-x': `${column.x}px`,
       } as CSSProperties,
       covers,
-      columnRef: (element: unknown) => {
+      columnRef: previousColumn?.columnRef ?? ((element: unknown) => {
         if (element instanceof HTMLElement) {
           columnNodes.set(id, element);
         } else {
           columnNodes.delete(id);
         }
-      },
-      trackRef: (element: unknown) => {
+      }),
+      trackRef: previousColumn?.trackRef ?? ((element: unknown) => {
         if (element instanceof HTMLElement) trackNodes.set(id, element);
         else trackNodes.delete(id);
-      },
+      }),
     };
   });
 }
@@ -601,41 +605,14 @@ onBeforeUnmount(() => {
           :style="column.style"
         >
           <div :ref="column.trackRef" class="cover-wall__track">
-            <div v-for="copy in column.copyCount" :key="copy" class="cover-wall__group">
-              <button
-                v-for="(cover, index) in column.covers"
-                :key="`${index}-${cover.id}`"
-                type="button"
-                class="cover-card"
-                :class="{
-                  'is-selected': cover.id === selectedId,
-                  'is-focus-card': column.id === focusedCard?.columnId && cover.id === focusedCard?.coverId,
-                }"
-                :style="{ '--wall-card-height': `${column.heights[index]}px` }"
-                tabindex="-1"
-                :aria-label="`选择封面：${cover.title}`"
-                @click="focusCover(cover, column.id, $event)"
-              >
-                <img
-                  class="cover-card__image"
-                  :src="cover.src"
-                  :style="{ objectPosition: cover.objectPosition }"
-                  :width="column.size"
-                  :height="column.heights[index]"
-                  alt=""
-                  decoding="async"
-                  :draggable="false"
-                >
-                <span class="cover-card__shade" />
-                <span class="cover-card__caption">
-                  <span class="cover-card__title">{{ cover.title }}</span>
-                  <span class="cover-card__subtitle">{{ cover.subtitle }}</span>
-                </span>
-                <span class="cover-card__action">
-                  <AppIcon :name="cover.id === selectedId ? 'check' : 'arrow-up-right'" :size="20" />
-                </span>
-              </button>
-            </div>
+            <CoverWallGroup
+              v-for="copy in column.copyCount"
+              :key="copy"
+              :covers="column.covers"
+              :selected-id="selectedId"
+              :focused-id="column.id === focusedCard?.columnId ? focusedCard.coverId : null"
+              @select="(cover, event) => focusCover(cover, column.id, event)"
+            />
           </div>
         </div>
       </div>
@@ -738,12 +715,6 @@ onBeforeUnmount(() => {
   cursor: pointer;
 }
 
-.cover-wall.is-card-focus .cover-card.is-focus-card .cover-card__shade,
-.cover-wall.is-card-focus .cover-card.is-focus-card .cover-card__caption {
-  opacity: 1;
-  transform: none;
-}
-
 .cover-wall__plane {
   position: relative;
   width: 100%;
@@ -754,7 +725,7 @@ onBeforeUnmount(() => {
   position: absolute;
   top: 0;
   left: 0;
-  width: var(--wall-card-size);
+  width: var(--wall-column-size, var(--wall-card-size));
   height: 100%;
   min-width: 0;
   transform: translate3d(var(--wall-column-x, var(--wall-column-initial-x)), 0, 0);
@@ -762,8 +733,7 @@ onBeforeUnmount(() => {
 }
 
 .cover-wall.is-dragging,
-.cover-wall.is-dragging .cover-wall__scene,
-.cover-wall.is-dragging .cover-card {
+.cover-wall.is-dragging .cover-wall__scene {
   cursor: grabbing;
 }
 
@@ -776,129 +746,6 @@ onBeforeUnmount(() => {
   animation-direction: var(--column-direction, normal);
   animation-timing-function: linear;
   animation-iteration-count: infinite;
-}
-
-.cover-wall__group {
-  box-sizing: border-box;
-  display: flex;
-  flex-direction: column;
-  gap: var(--wall-gap);
-  padding-bottom: var(--wall-gap);
-  pointer-events: none;
-}
-
-.cover-card {
-  position: relative;
-  box-sizing: border-box;
-  display: block;
-  flex: 0 0 var(--wall-card-height, var(--wall-card-size));
-  width: var(--wall-card-size);
-  height: var(--wall-card-height, var(--wall-card-size));
-  overflow: hidden;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: #211e1d;
-  color: #fff;
-  text-align: left;
-  cursor: grab;
-  user-select: none;
-  pointer-events: auto;
-  -webkit-app-region: no-drag;
-}
-
-.cover-card::after {
-  position: absolute;
-  z-index: 2;
-  inset: 0;
-  border: 1px solid rgb(255 255 255 / 7%);
-  border-radius: inherit;
-  content: '';
-  pointer-events: none;
-  transition: border-color 180ms ease;
-}
-
-.cover-card.is-selected::after {
-  border: 2px solid rgb(244 231 205 / 72%);
-}
-
-.cover-card__image {
-  display: block;
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  opacity: 0.87;
-  pointer-events: none;
-  transition: opacity 240ms ease, transform 360ms ease;
-}
-
-.cover-card__shade {
-  position: absolute;
-  inset: 0;
-  background: linear-gradient(180deg, transparent 42%, rgb(10 9 8 / 18%) 65%, rgb(10 9 8 / 84%) 100%);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 220ms ease;
-}
-
-.cover-card__caption {
-  position: absolute;
-  right: 64px;
-  bottom: 23px;
-  left: 23px;
-  display: grid;
-  gap: 6px;
-  opacity: 0;
-  transform: translateY(5px);
-  pointer-events: none;
-  transition: opacity 220ms ease, transform 220ms ease;
-}
-
-.cover-card__title,
-.cover-card__subtitle {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-}
-
-.cover-card__title {
-  font-size: clamp(14px, 1.02vw, 19px);
-  font-weight: 550;
-  letter-spacing: 0.025em;
-}
-
-.cover-card__subtitle {
-  color: rgb(255 255 255 / 58%);
-  font-size: 11px;
-  letter-spacing: 0.055em;
-}
-
-.cover-card__action {
-  position: absolute;
-  right: 19px;
-  bottom: 22px;
-  display: grid;
-  width: 34px;
-  height: 34px;
-  place-items: center;
-  border: 1px solid rgb(255 255 255 / 24%);
-  border-radius: 50%;
-  background: rgb(255 255 255 / 10%);
-  opacity: 0;
-  pointer-events: none;
-  transition: opacity 220ms ease;
-}
-
-.cover-card:focus-visible {
-  outline: 2px solid #f3e5cf;
-  outline-offset: -5px;
-}
-
-.cover-card:focus .cover-card__shade,
-.cover-card:focus .cover-card__action,
-.cover-card:focus .cover-card__caption {
-  opacity: 1;
-  transform: none;
 }
 
 .cover-wall__vignette {
@@ -1060,26 +907,6 @@ onBeforeUnmount(() => {
     animation-play-state: paused;
   }
 
-  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__image {
-    opacity: 1;
-    transform: scale(1.025);
-  }
-
-  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__shade,
-  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__caption,
-  .cover-wall:not(.is-interacting) .cover-card:hover .cover-card__action {
-    opacity: 1;
-    transform: none;
-  }
-
-  .cover-wall:not(.is-interacting) .cover-card:hover::after {
-    border-color: rgb(255 255 255 / 29%);
-  }
-
-  .cover-wall:not(.is-interacting) .cover-card.is-selected:hover::after {
-    border-color: rgb(244 231 205 / 88%);
-  }
-
   .cover-wall__reset:hover {
     border-color: rgb(232 219 199 / 36%);
     background: rgb(232 219 199 / 12%);
@@ -1091,11 +918,6 @@ onBeforeUnmount(() => {
     animation-play-state: paused;
   }
 
-  .cover-card::after,
-  .cover-card__image,
-  .cover-card__shade,
-  .cover-card__caption,
-  .cover-card__action,
   .cover-wall__reset {
     transition: none;
   }
