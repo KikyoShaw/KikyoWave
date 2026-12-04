@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch, type CSSProperties } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch, type CSSProperties } from 'vue';
 import type { Cover } from '../types';
 import { useCoverWallDrag } from '../composables/useCoverWallDrag';
+import { useCoverWallTransition } from '../composables/useCoverWallTransition';
 import { COVER_WALL_VIEW, getCoverWallViewBounds } from '../utils/coverWallView';
 import AppIcon from './AppIcon.vue';
 
@@ -77,7 +78,9 @@ const dimensions = ref({ width: 1600, height: 900 });
 const columns = shallowRef<WallColumn[]>([]);
 const focusedCard = shallowRef<CardFocus | null>(null);
 let focusTimer: ReturnType<typeof setTimeout> | undefined;
-let focusInputActive = false;
+let focusRevision = 0;
+let focusLayoutPending = false;
+let disposed = false;
 const motionColumns: ColumnMotion[] = [];
 const columnNodes = new Map<number, HTMLElement>();
 const trackNodes = new Map<number, HTMLElement>();
@@ -232,7 +235,8 @@ function moveColumns(screenDx: number, screenDy: number) {
   if (changedColumns) columns.value = changedColumns;
 }
 
-const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCoverWallDrag({
+const focusMotion = useCoverWallTransition(wall);
+const { onPointerDown, onClickCapture, onFocusIn, isActive: isDragActive, cancelForLayout, cancel: cancelDrag } = useCoverWallDrag({
   wall,
   paused: () => props.paused,
   canDrag: () => props.covers.length > 0,
@@ -240,13 +244,10 @@ const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCove
   onMove: moveColumns,
   onStart: refreshAnimationReferences,
   onPress: () => {
-    focusInputActive = true;
+    focusMotion.cancel();
     clearFocusTimer();
   },
-  onStop: () => {
-    focusInputActive = false;
-    scheduleFocusRestore();
-  },
+  onStop: scheduleFocusRestore,
 });
 
 function clearFocusTimer() {
@@ -256,15 +257,38 @@ function clearFocusTimer() {
 
 function scheduleFocusRestore() {
   clearFocusTimer();
-  if (!focusedCard.value || focusInputActive) return;
-  focusTimer = setTimeout(exitFocus, FOCUS_DURATION_MS);
+  if (disposed || !focusedCard.value || isDragActive()) return;
+  focusTimer = setTimeout(() => {
+    focusTimer = undefined;
+    if (!disposed && !isDragActive()) exitFocus();
+  }, FOCUS_DURATION_MS);
 }
 
-function exitFocus() {
+function updateFocus(next: CardFocus | null, onCommit?: () => void, animate = true) {
+  const revision = ++focusRevision;
+  const snapshot = animate ? focusMotion.capture() : null;
+  if (!animate) focusMotion.cancel();
+  if (disposed) return;
+  if (next && (!props.covers.some(cover => cover.id === next.coverId)
+    || !motionColumns.some(column => column.id === next.columnId))) return;
+  focusLayoutPending = true;
+  focusedCard.value = next;
+  onCommit?.();
+  void nextTick().then(async () => {
+    if (disposed || revision !== focusRevision) return;
+    focusLayoutPending = false;
+    await focusMotion.play(snapshot);
+    if (disposed || revision !== focusRevision) return;
+    if (next) scheduleFocusRestore();
+  });
+}
+
+function exitFocus(animate = true) {
   clearFocusTimer();
   if (!focusedCard.value) return;
-  focusedCard.value = null;
   cancelDrag();
+  clearFocusTimer();
+  updateFocus(null, undefined, animate);
 }
 
 function focusCover(cover: Cover, columnId: number) {
@@ -272,21 +296,25 @@ function focusCover(cover: Cover, columnId: number) {
   if (!motionColumns.some(column => column.id === columnId)) return;
   cancelDrag();
   clearFocusTimer();
-  focusedCard.value = { columnId, coverId: cover.id };
-  scheduleFocusRestore();
-  emit('select', cover);
+  updateFocus({ columnId, coverId: cover.id }, () => emit('select', cover));
 }
 
 function selectKeyboardCover(cover: Cover) {
-  exitFocus();
+  exitFocus(false);
   emit('select', cover);
 }
 
 function resetColumns() {
   if (!hasMeasuredSize) return;
-  if (focusedCard.value && previousCovers !== props.covers) {
-    exitFocus();
-    return;
+  if (!focusLayoutPending) focusMotion.cancel();
+  if (previousCovers && previousCovers !== props.covers) {
+    focusRevision += 1;
+    focusLayoutPending = false;
+    focusMotion.cancel();
+    if (focusedCard.value) {
+      exitFocus(false);
+      return;
+    }
   }
   const previous = previousLayout;
   const next = layout.value;
@@ -323,7 +351,7 @@ function resetColumns() {
     }
   }
 
-  cancelDrag();
+  cancelForLayout();
   previousCovers = props.covers;
   previousLayout = next;
   phasesToRestore.clear();
@@ -362,7 +390,9 @@ function resetColumns() {
       rowOffsets.push(groupHeight);
       groupHeight += height + gap;
     }
-    const copyCount = Math.ceil((next.sceneHeight + gap) / groupHeight) + 1;
+    // Keep the same repeated nodes on both sides of a focus transition.
+    const baseGroupHeight = rowCount * (baseSize + gap);
+    const copyCount = Math.ceil((next.sceneHeight + gap) / baseGroupHeight) + 1;
     const flowSign: ColumnMotion['flowSign'] = modulo(offset, 2) === 0
       ? anchorFlowSign
       : anchorFlowSign === 1 ? -1 : 1;
@@ -470,6 +500,7 @@ function onWheel(event: WheelEvent) {
   const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? WHEEL_LINE_PIXELS
     : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? dimensions.value.height : 1;
   event.preventDefault();
+  focusMotion.cancel();
   if (focusedCard.value) scheduleFocusRestore();
   // Clamp every event, so reversing at either limit responds without accumulated overshoot.
   const current = pendingCardSize ?? cardSize.value;
@@ -493,6 +524,10 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
+  focusRevision += 1;
+  focusLayoutPending = false;
+  focusMotion.cancel();
   clearFocusTimer();
   wall.value?.removeEventListener('wheel', onWheel);
   if (wheelFrameId !== null) window.cancelAnimationFrame(wheelFrameId);
@@ -575,7 +610,7 @@ onBeforeUnmount(() => {
       class="cover-wall__focus-back"
       aria-label="返回倾斜浏览"
       title="返回倾斜浏览"
-      @click="exitFocus"
+      @click="exitFocus()"
     >
       <AppIcon name="arrow-left" :size="22" />
     </button>

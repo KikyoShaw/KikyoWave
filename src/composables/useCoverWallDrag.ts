@@ -38,6 +38,8 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   onPointerDown: (event: PointerEvent) => void;
   onClickCapture: (event: MouseEvent) => void;
   onFocusIn: (event: FocusEvent) => void;
+  isActive: () => boolean;
+  cancelForLayout: () => void;
   cancel: () => void;
 } {
   let mounted = false;
@@ -135,6 +137,24 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     element?.classList.remove('is-interacting', 'is-dragging');
     element = null;
     if (hadSession) options.onStop?.();
+  }
+
+  function cancelForLayout() {
+    if (activePointerId === null) {
+      cancel();
+      return;
+    }
+    // Rebase an active press onto the new geometry without losing its release listener.
+    stopFrame();
+    pendingX = pendingY = 0;
+    velocityX = velocityY = 0;
+    inertiaRemaining = 0;
+    targetRotateX = startRotateX = rotateX;
+    targetRotateY = startRotateY = rotateY;
+    startX = lastX;
+    startY = lastY;
+    tiltWidth = Math.max(1, (element?.clientWidth ?? 1) * TILT_DISTANCE_RATIO);
+    tiltHeight = Math.max(1, (element?.clientHeight ?? 1) * TILT_DISTANCE_RATIO);
   }
 
   function beginInteraction() {
@@ -412,5 +432,12 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     document.removeEventListener('visibilitychange', onVisibilityChange);
   });
 
-  return { onPointerDown, onClickCapture, onFocusIn, cancel };
+  return {
+    onPointerDown,
+    onClickCapture,
+    onFocusIn,
+    isActive: () => activePointerId !== null || interacting,
+    cancelForLayout,
+    cancel,
+  };
 }
