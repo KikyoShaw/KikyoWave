@@ -5,8 +5,11 @@ export interface CoverWallDragOptions {
   wall: Ref<HTMLElement | null>;
   paused: () => boolean;
   canDrag: () => boolean;
+  canTilt?: () => boolean;
   onMove: (dx: number, dy: number) => void;
   onStart: () => void;
+  onPress?: () => void;
+  onStop?: () => void;
 }
 
 // Distances use screen CSS pixels; velocities use CSS pixels per millisecond.
@@ -70,6 +73,10 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     return !options.paused() && !reducedMotion;
   }
 
+  function tiltEnabled() {
+    return motionEnabled() && options.canTilt?.() !== false;
+  }
+
   function stopFrame() {
     if (frameId !== null) window.cancelAnimationFrame(frameId);
     frameId = null;
@@ -109,6 +116,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   // Stop transient input and inertia without discarding the current viewing pose.
   function cancel() {
     if (!mounted) return;
+    const hadSession = element !== null;
     if (dragging) suppressClick = true;
     const pointerId = activePointerId;
     activePointerId = null;
@@ -126,6 +134,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     interacting = false;
     element?.classList.remove('is-interacting', 'is-dragging');
     element = null;
+    if (hadSession) options.onStop?.();
   }
 
   function beginInteraction() {
@@ -143,7 +152,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
   }
 
   function updateTiltTarget() {
-    if (!motionEnabled()) return;
+    if (!tiltEnabled()) return;
     targetRotateX = clampAngle(
       startRotateX + (lastY - startY) / tiltHeight * COVER_WALL_VIEW.maxRotateX,
       COVER_WALL_VIEW.maxRotateX,
@@ -182,7 +191,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     if (activePointerId !== null) {
       flushMovement();
       if (element !== root || !interacting) return;
-      const following = dragging && motionEnabled() && advanceTilt(dt);
+      const following = dragging && tiltEnabled() && advanceTilt(dt);
       if (following) requestFrame();
       else lastFrameTime = 0;
       return;
@@ -207,7 +216,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
       if (element !== root || !interacting) return;
     }
 
-    const following = advanceTilt(dt);
+    const following = tiltEnabled() && advanceTilt(dt);
     if (inertiaRemaining > 0 || following) requestFrame();
     else cancel();
   }
@@ -297,7 +306,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
       velocityX = velocityY = 0;
     }
     lastFrameTime = now;
-    if (inertiaRemaining > 0 || hasPendingTilt()) requestFrame();
+    if (inertiaRemaining > 0 || (tiltEnabled() && hasPendingTilt())) requestFrame();
     else cancel();
   }
 
@@ -341,6 +350,7 @@ export function useCoverWallDrag(options: CoverWallDragOptions): {
     window.addEventListener('pointerup', onPointerUp, true);
     window.addEventListener('pointercancel', onPointerCancel, true);
     root.addEventListener('lostpointercapture', onLostPointerCapture);
+    options.onPress?.();
     if (takingOver) beginInteraction();
   }
 

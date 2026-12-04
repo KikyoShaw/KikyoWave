@@ -28,6 +28,11 @@ interface ColumnMotion {
   worldColumn: number;
   flowSign: 1 | -1;
   coverOffset: number;
+  size: number;
+  pitch: number;
+  groupHeight: number;
+  rowHeights: number[];
+  rowOffsets: number[];
   duration: number;
   delay: number;
   animation: Animation | null;
@@ -35,10 +40,24 @@ interface ColumnMotion {
 
 interface WallColumn {
   id: number;
+  size: number;
+  copyCount: number;
+  heights: number[];
   style: CSSProperties;
   covers: Cover[];
   columnRef: (element: unknown) => void;
   trackRef: (element: unknown) => void;
+}
+
+interface RowPosition {
+  row: number;
+  fraction: number;
+  inGap: boolean;
+}
+
+interface CardFocus {
+  columnId: number;
+  coverId: number;
 }
 
 const BUFFER_COLUMNS = 2;
@@ -47,6 +66,8 @@ const MIN_CARD_SIZE = 120;
 const MAX_CARD_SIZE = 360;
 const DEFAULT_CARD_SIZE = 280;
 const CARD_GAP = 12;
+const FOCUS_DURATION_MS = 5000;
+const FOCUS_CARD_SCALE = 1.8;
 const WHEEL_SIZE_PER_PIXEL = 0.18;
 const WHEEL_LINE_PIXELS = 16;
 const phases = [0.12, 0.66, 0.32, 0.84, 0.49, 0.06, 0.72] as const;
@@ -54,6 +75,9 @@ const wall = ref<HTMLElement | null>(null);
 const cardSize = ref(Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, DEFAULT_CARD_SIZE)));
 const dimensions = ref({ width: 1600, height: 900 });
 const columns = shallowRef<WallColumn[]>([]);
+const focusedCard = shallowRef<CardFocus | null>(null);
+let focusTimer: ReturnType<typeof setTimeout> | undefined;
+let focusInputActive = false;
 const motionColumns: ColumnMotion[] = [];
 const columnNodes = new Map<number, HTMLElement>();
 const trackNodes = new Map<number, HTMLElement>();
@@ -79,6 +103,16 @@ function getColumnTime(column: ColumnMotion, phase: number) {
   return modulo(column.delay + column.flowSign * phase * column.duration, column.duration);
 }
 
+function getRowPosition(column: ColumnMotion, phase: number, centerY: number): RowPosition {
+  const y = modulo(centerY + phase * column.groupHeight, column.groupHeight);
+  let row = column.rowOffsets.length - 1;
+  while (row > 0 && column.rowOffsets[row]! > y) row -= 1;
+  const offset = y - column.rowOffsets[row]!;
+  const height = column.rowHeights[row]!;
+  const inGap = offset > height;
+  return { row, inGap, fraction: inGap ? (offset - height) / CARD_GAP : offset / height };
+}
+
 const layout = computed(() => {
   const { width, height } = dimensions.value;
   const size = cardSize.value;
@@ -88,23 +122,22 @@ const layout = computed(() => {
   const pitch = size + gap;
   const columnCount = Math.ceil((width + horizontalOverscan * 2 + gap) / pitch);
   const verticalOverscan = Math.ceil(Math.max(gap, view.halfHeight - height / 2 + gap));
-  const requiredRows = Math.ceil((height + verticalOverscan * 2) / pitch) + 1;
-  // One complete source sequence is a period; add only enough copies for the covered plane.
   const rowCount = Math.max(1, props.covers.length);
-  const copyCount = Math.ceil(requiredRows / rowCount) + 1;
+  const focusSize = focusedCard.value ? size * FOCUS_CARD_SCALE : size;
 
   return {
     columnCount,
     cardSize: size,
+    focusSize,
     gap,
     verticalOverscan,
     rowCount,
-    copyCount,
     pitch,
     perspective: view.perspective,
-    groupHeight: rowCount * pitch,
-    planeWidth: columnCount * pitch - gap,
+    planeWidth: columnCount * pitch - gap + focusSize - size,
+    sceneHeight: height + verticalOverscan * 2,
     centerY: height / 2 + verticalOverscan,
+    scale: focusedCard.value ? 1 : SCENE_SCALE,
   };
 });
 let previousLayout: typeof layout.value | undefined;
@@ -114,7 +147,6 @@ const wallStyle = computed<CSSProperties>(() => ({
   '--wall-gap': `${layout.value.gap}px`,
   '--wall-overscan-y': `${layout.value.verticalOverscan}px`,
   '--wall-plane-width': `${layout.value.planeWidth}px`,
-  '--wall-copy-count': layout.value.copyCount,
   '--wall-perspective': `${layout.value.perspective}px`,
   '--wall-base-rotate-x': `${COVER_WALL_VIEW.baseRotateX}deg`,
   '--wall-base-rotate-y': `${COVER_WALL_VIEW.baseRotateY}deg`,
@@ -152,11 +184,11 @@ function applyPlaybackRate() {
 }
 
 function moveColumns(screenDx: number, screenDy: number) {
-  const dx = screenDx / SCENE_SCALE;
-  const dy = screenDy / SCENE_SCALE;
-  const { pitch, columnCount, groupHeight } = layout.value;
+  const { scale, pitch, columnCount } = layout.value;
+  const dx = screenDx / scale;
+  const dy = screenDy / scale;
   const minimumX = -BUFFER_COLUMNS * pitch;
-  const span = motionColumns.length * pitch;
+  const span = motionColumns.reduce((total, column) => total + column.pitch, 0);
   if (span === 0) return;
   let changedColumns: WallColumn[] | undefined;
 
@@ -167,11 +199,15 @@ function moveColumns(screenDx: number, screenDy: number) {
       if (wraps !== 0) {
         column.x -= wraps * span;
         column.worldColumn = modulo(column.worldColumn - wraps * motionColumns.length, columnCount);
-        column.coverOffset = Math.floor(column.worldColumn * props.covers.length / columnCount);
-        if (modulo(wraps * motionColumns.length, 2) !== 0) {
-          column.flowSign = column.flowSign === 1 ? -1 : 1;
+        if (column.id !== focusedCard.value?.columnId) {
+          column.coverOffset = Math.floor(column.worldColumn * props.covers.length / columnCount);
         }
-        // Only the offscreen column changes images and direction; visible tracks keep their own phase.
+        if (modulo(wraps * motionColumns.length, 2) !== 0) {
+          const time = column.animation?.currentTime;
+          const phase = typeof time === 'number' && Number.isFinite(time) ? getColumnPhase(column, time) : undefined;
+          column.flowSign = column.flowSign === 1 ? -1 : 1;
+          if (phase !== undefined && column.animation) column.animation.currentTime = getColumnTime(column, phase);
+        }
         changedColumns ??= [...columns.value];
         changedColumns[index] = {
           ...changedColumns[index]!,
@@ -188,7 +224,7 @@ function moveColumns(screenDx: number, screenDy: number) {
     const animation = column.animation;
     const time = animation?.currentTime;
     if (dy !== 0 && animation && typeof time === 'number' && Number.isFinite(time)) {
-      const phase = modulo(getColumnPhase(column, time) - dy / groupHeight, 1);
+      const phase = modulo(getColumnPhase(column, time) - dy / column.groupHeight, 1);
       animation.currentTime = getColumnTime(column, phase);
     }
   }
@@ -200,30 +236,90 @@ const { onPointerDown, onClickCapture, onFocusIn, cancel: cancelDrag } = useCove
   wall,
   paused: () => props.paused,
   canDrag: () => props.covers.length > 0,
+  canTilt: () => focusedCard.value === null,
   onMove: moveColumns,
   onStart: refreshAnimationReferences,
+  onPress: () => {
+    focusInputActive = true;
+    clearFocusTimer();
+  },
+  onStop: () => {
+    focusInputActive = false;
+    scheduleFocusRestore();
+  },
 });
+
+function clearFocusTimer() {
+  if (focusTimer !== undefined) clearTimeout(focusTimer);
+  focusTimer = undefined;
+}
+
+function scheduleFocusRestore() {
+  clearFocusTimer();
+  if (!focusedCard.value || focusInputActive) return;
+  focusTimer = setTimeout(exitFocus, FOCUS_DURATION_MS);
+}
+
+function exitFocus() {
+  clearFocusTimer();
+  if (!focusedCard.value) return;
+  focusedCard.value = null;
+  cancelDrag();
+}
+
+function focusCover(cover: Cover, columnId: number) {
+  if (!props.covers.some(item => item.id === cover.id)) return;
+  if (!motionColumns.some(column => column.id === columnId)) return;
+  cancelDrag();
+  clearFocusTimer();
+  focusedCard.value = { columnId, coverId: cover.id };
+  scheduleFocusRestore();
+  emit('select', cover);
+}
+
+function selectKeyboardCover(cover: Cover) {
+  exitFocus();
+  emit('select', cover);
+}
 
 function resetColumns() {
   if (!hasMeasuredSize) return;
+  if (focusedCard.value && previousCovers !== props.covers) {
+    exitFocus();
+    return;
+  }
   const previous = previousLayout;
   const next = layout.value;
+  const focus = focusedCard.value;
   refreshAnimationReferences();
+  const ordered = [...motionColumns].sort((left, right) => left.x - right.x);
   let anchor: ColumnMotion | undefined;
   if (previousCovers === props.covers && previous) {
-    for (const column of motionColumns) {
-      if (!anchor || Math.abs(column.x + previous.cardSize / 2 - previous.planeWidth / 2)
-        < Math.abs(anchor.x + previous.cardSize / 2 - previous.planeWidth / 2)) anchor = column;
+    if (focus) anchor = ordered.find(column => column.id === focus.columnId);
+    else {
+      for (const column of ordered) {
+        if (!anchor || Math.abs(column.x + column.size / 2 - previous.planeWidth / 2)
+          < Math.abs(anchor.x + anchor.size / 2 - previous.planeWidth / 2)) anchor = column;
+      }
     }
   }
-  const reusable = new Map<number, { column: ColumnMotion; phase: number | undefined }>();
+  if (focus && !anchor) {
+    exitFocus();
+    return;
+  }
+  const reusable = new Map<number, {
+    column: ColumnMotion;
+    position: RowPosition | undefined;
+  }>();
   if (anchor && previous) {
-    for (const column of motionColumns) {
+    const anchorIndex = ordered.indexOf(anchor);
+    for (const [index, column] of ordered.entries()) {
       const time = column.animation?.currentTime;
       const phase = typeof time === 'number' && Number.isFinite(time)
         ? getColumnPhase(column, time)
         : phasesToRestore.get(column.id);
-      reusable.set(Math.round((column.x - anchor.x) / previous.pitch), { column, phase });
+      const position = phase === undefined ? undefined : getRowPosition(column, phase, previous.centerY);
+      reusable.set(index - anchorIndex, { column, position });
     }
   }
 
@@ -237,20 +333,36 @@ function resetColumns() {
     return;
   }
 
-  const { columnCount, cardSize: size, pitch, groupHeight } = next;
-  // Retain the central column and its fractional horizontal offset when the grid changes size.
-  const anchorX = anchor && previous
-    ? next.planeWidth / 2 - size / 2
-      + (anchor.x + previous.cardSize / 2 - previous.planeWidth / 2) * pitch / previous.pitch
-    : (next.planeWidth - dimensions.value.width) / 2;
+  const { columnCount, cardSize: baseSize, pitch, gap, rowCount } = next;
+  const anchorSize = focus ? next.focusSize : baseSize;
+  const anchorX = focus
+    ? next.planeWidth / 2 - anchorSize / 2
+    : anchor && previous
+      ? next.planeWidth / 2 - anchorSize / 2
+        + (anchor.x + anchor.size / 2 - previous.planeWidth / 2) * pitch / anchor.pitch
+      : (next.planeWidth - dimensions.value.width) / 2;
   const anchorWorldColumn = anchor?.worldColumn ?? 0;
   const anchorFlowSign = anchor?.flowSign ?? -1;
   const firstOffset = Math.ceil((-BUFFER_COLUMNS * pitch - anchorX) / pitch);
+  const extraWidth = next.focusSize - baseSize;
   columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, index) => {
     const offset = firstOffset + index;
     const saved = reusable.get(offset);
     const id = saved?.column.id ?? nextColumnId++;
+    const isFocused = id === focus?.columnId;
+    const size = isFocused ? next.focusSize : baseSize;
+    const columnPitch = size + gap;
     const worldColumn = anchorWorldColumn + offset;
+    const coverOffset = saved?.column.coverOffset ?? Math.floor(worldColumn * props.covers.length / columnCount);
+    const covers = coversForOffset(coverOffset);
+    const heights = covers.map(cover => isFocused && cover.id === focus?.coverId ? size : baseSize);
+    const rowOffsets: number[] = [];
+    let groupHeight = 0;
+    for (const height of heights) {
+      rowOffsets.push(groupHeight);
+      groupHeight += height + gap;
+    }
+    const copyCount = Math.ceil((next.sceneHeight + gap) / groupHeight) + 1;
     const flowSign: ColumnMotion['flowSign'] = modulo(offset, 2) === 0
       ? anchorFlowSign
       : anchorFlowSign === 1 ? -1 : 1;
@@ -261,29 +373,48 @@ function resetColumns() {
       x: 0,
       worldColumn,
       flowSign,
-      coverOffset: Math.floor(worldColumn * props.covers.length / columnCount),
+      coverOffset,
+      size,
+      pitch: columnPitch,
+      groupHeight,
+      rowHeights: heights,
+      rowOffsets,
       duration,
       delay,
       animation: null,
     };
-    if (saved?.phase !== undefined && previous) {
-      // Keep the same source sequence and pitch fraction under the viewport center.
-      const centerRow = modulo(
-        (previous.centerY + saved.phase * previous.groupHeight) / previous.pitch,
-        previous.rowCount,
-      );
-      const phase = modulo(centerRow * pitch - next.centerY, groupHeight) / groupHeight;
-      phasesToRestore.set(id, phase);
+    if (saved?.position) {
+      const position = saved.position;
+      const height = heights[position.row]!;
+      const withinRow = position.inGap ? height + position.fraction * gap : position.fraction * height;
+      const y = rowOffsets[position.row]! + withinRow;
+      phasesToRestore.set(id, modulo(y - next.centerY, groupHeight) / groupHeight);
     }
-    column.x = anchorX + offset * pitch;
+    if (isFocused && focus) {
+      const sourceIndex = props.covers.findIndex(cover => cover.id === focus.coverId);
+      const row = modulo(sourceIndex - column.coverOffset, rowCount);
+      const y = rowOffsets[row]! + heights[row]! / 2;
+      phasesToRestore.set(id, modulo(y - next.centerY, groupHeight) / groupHeight);
+    }
+    column.x = anchorX + offset * pitch + (focus && offset > 0 ? extraWidth : 0);
     column.flowSign = flowSign;
+    column.size = size;
+    column.pitch = columnPitch;
+    column.groupHeight = groupHeight;
+    column.rowHeights = heights;
+    column.rowOffsets = rowOffsets;
     column.duration = duration;
     column.delay = delay;
     column.animation = null;
     motionColumns.push(column);
     return {
       id,
+      size,
+      copyCount,
+      heights,
       style: {
+        '--wall-card-size': `${size}px`,
+        '--wall-copy-count': copyCount,
         '--column-duration': `${duration}ms`,
         '--column-delay': `${delay}ms`,
         '--column-direction': flowSign === 1 ? 'normal' : 'reverse',
@@ -308,6 +439,9 @@ function resetColumns() {
 
 watch([layout, () => props.covers], resetColumns, { immediate: true });
 watch([columns, () => props.speed], applyPlaybackRate, { flush: 'post' });
+watch(() => props.selectedId, id => {
+  if (focusedCard.value && id !== focusedCard.value.coverId) exitFocus();
+});
 
 function updateDimensions(width: number, height: number) {
   const roundedWidth = Math.round(width);
@@ -336,6 +470,7 @@ function onWheel(event: WheelEvent) {
   const unit = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? WHEEL_LINE_PIXELS
     : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? dimensions.value.height : 1;
   event.preventDefault();
+  if (focusedCard.value) scheduleFocusRestore();
   // Clamp every event, so reversing at either limit responds without accumulated overshoot.
   const current = pendingCardSize ?? cardSize.value;
   const size = Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, current - event.deltaY * unit * WHEEL_SIZE_PER_PIXEL));
@@ -358,6 +493,7 @@ onMounted(() => {
 });
 
 onBeforeUnmount(() => {
+  clearFocusTimer();
   wall.value?.removeEventListener('wheel', onWheel);
   if (wheelFrameId !== null) window.cancelAnimationFrame(wheelFrameId);
   wheelFrameId = null;
@@ -374,7 +510,7 @@ onBeforeUnmount(() => {
   <section
     ref="wall"
     class="cover-wall"
-    :class="{ 'is-paused': paused, 'is-empty': covers.length === 0 }"
+    :class="{ 'is-paused': paused, 'is-empty': covers.length === 0, 'is-card-focus': focusedCard !== null }"
     :style="wallStyle"
     aria-label="封面漫游"
     @pointerdown="onPointerDown"
@@ -389,26 +525,31 @@ onBeforeUnmount(() => {
           :key="column.id"
           :ref="column.columnRef"
           class="cover-wall__column"
+          :class="{ 'is-focus-column': column.id === focusedCard?.columnId }"
           :style="column.style"
         >
           <div :ref="column.trackRef" class="cover-wall__track">
-            <div v-for="copy in layout.copyCount" :key="copy" class="cover-wall__group">
+            <div v-for="copy in column.copyCount" :key="copy" class="cover-wall__group">
               <button
                 v-for="(cover, index) in column.covers"
                 :key="`${index}-${cover.id}`"
                 type="button"
                 class="cover-card"
-                :class="{ 'is-selected': cover.id === selectedId }"
+                :class="{
+                  'is-selected': cover.id === selectedId,
+                  'is-focus-card': column.id === focusedCard?.columnId && cover.id === focusedCard?.coverId,
+                }"
+                :style="{ '--wall-card-height': `${column.heights[index]}px` }"
                 tabindex="-1"
                 :aria-label="`选择封面：${cover.title}`"
-                @click="emit('select', cover)"
+                @click="focusCover(cover, column.id)"
               >
                 <img
                   class="cover-card__image"
                   :src="cover.src"
                   :style="{ objectPosition: cover.objectPosition }"
-                  :width="layout.cardSize"
-                  :height="layout.cardSize"
+                  :width="column.size"
+                  :height="column.heights[index]"
                   alt=""
                   decoding="async"
                   :draggable="false"
@@ -428,6 +569,17 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <button
+      v-if="focusedCard"
+      type="button"
+      class="cover-wall__focus-back"
+      aria-label="返回倾斜浏览"
+      title="返回倾斜浏览"
+      @click="exitFocus"
+    >
+      <AppIcon name="arrow-left" :size="22" />
+    </button>
+
     <div class="cover-wall__vignette" aria-hidden="true" />
 
     <!-- A focused choice is brought into view instead of tabbing to a moving, clipped copy. -->
@@ -439,7 +591,7 @@ onBeforeUnmount(() => {
         class="keyboard-cover"
         :aria-pressed="cover.id === selectedId"
         :aria-label="`选择封面：${cover.title}，${cover.subtitle}`"
-        @click="emit('select', cover)"
+        @click="selectKeyboardCover(cover)"
       >
         <img
           class="keyboard-cover__image"
@@ -493,6 +645,33 @@ onBeforeUnmount(() => {
   cursor: grab;
 }
 
+.cover-wall.is-card-focus .cover-wall__scene {
+  transform: translateX(-50%);
+}
+
+.cover-wall__focus-back {
+  position: absolute;
+  z-index: 4;
+  top: 18px;
+  left: 22px;
+  display: grid;
+  width: 48px;
+  height: 48px;
+  place-items: center;
+  border: 1px solid rgb(255 255 255 / 18%);
+  border-radius: 50%;
+  background: rgb(30 29 33 / 72%);
+  color: #ede8e2;
+  backdrop-filter: blur(12px);
+  cursor: pointer;
+}
+
+.cover-wall.is-card-focus .cover-card.is-focus-card .cover-card__shade,
+.cover-wall.is-card-focus .cover-card.is-focus-card .cover-card__caption {
+  opacity: 1;
+  transform: none;
+}
+
 .cover-wall__plane {
   position: relative;
   width: 100%;
@@ -540,9 +719,9 @@ onBeforeUnmount(() => {
   position: relative;
   box-sizing: border-box;
   display: block;
-  flex: 0 0 var(--wall-card-size);
+  flex: 0 0 var(--wall-card-height, var(--wall-card-size));
   width: var(--wall-card-size);
-  height: var(--wall-card-size);
+  height: var(--wall-card-height, var(--wall-card-size));
   overflow: hidden;
   padding: 0;
   border: 0;
@@ -662,6 +841,7 @@ onBeforeUnmount(() => {
 }
 
 .cover-wall.is-paused .cover-wall__track,
+.cover-wall.is-card-focus .cover-wall__column.is-focus-column .cover-wall__track,
 .cover-wall:not(.is-interacting):focus-within .cover-wall__track {
   animation-play-state: paused;
 }
