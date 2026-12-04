@@ -67,6 +67,7 @@ const BUFFER_COLUMNS = 2;
 const SCENE_SCALE = COVER_WALL_VIEW.scale;
 const MIN_CARD_SIZE = 120;
 const MAX_CARD_SIZE = 360;
+const MAX_PLAYBACK_RATE = 3;
 const DEFAULT_CARD_SIZE = 280;
 const CARD_GAP = 12;
 const FOCUS_DURATION_MS = 5000;
@@ -79,7 +80,7 @@ const cardSize = ref(Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, DEFAULT_CAR
 const dimensions = ref({ width: 1600, height: 900 });
 const columns = shallowRef<WallColumn[]>([]);
 const layoutSync = ref(0);
-const playbackRate = computed(() => Number.isFinite(props.speed) ? Math.min(3, Math.max(0.2, props.speed)) : 1);
+const playbackRate = computed(() => Number.isFinite(props.speed) ? Math.min(MAX_PLAYBACK_RATE, Math.max(0.2, props.speed)) : 1);
 const focusedCard = shallowRef<CardFocus | null>(null);
 let focusTimer: ReturnType<typeof setTimeout> | undefined;
 let focusRevision = 0;
@@ -254,7 +255,7 @@ function moveColumns(screenDx: number, screenDy: number) {
   if (changedColumns) columns.value = changedColumns;
 }
 
-const focusMotion = useCoverWallTransition(wall, () => props.viewMotionAllowed);
+const focusMotion = useCoverWallTransition(wall, () => props.viewMotionAllowed, MAX_PLAYBACK_RATE);
 const { onPointerDown, onClickCapture, onFocusIn, isActive: isDragActive, cancelForLayout, cancel: cancelDrag } = useCoverWallDrag({
   wall,
   paused: () => props.paused,
@@ -285,7 +286,7 @@ function scheduleFocusRestore() {
 
 function updateFocus(next: CardFocus | null, onCommit?: () => void, animate = true, clickedCard?: HTMLElement) {
   const revision = ++focusRevision;
-  const snapshot = animate ? focusMotion.capture(clickedCard) : null;
+  const snapshot = animate ? focusMotion.capture(clickedCard, next ? cardSize.value * FOCUS_CARD_SCALE : undefined) : null;
   if (!animate) focusMotion.cancel();
   if (disposed) return;
   if (next && (!props.covers.some(cover => cover.id === next.coverId)

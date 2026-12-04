@@ -14,10 +14,14 @@ interface RowGeometry {
   height: number;
 }
 
-interface ColumnGeometry {
+interface ColumnPlacement {
   x: number;
   width: number;
+}
+
+interface ColumnGeometry extends ColumnPlacement {
   trackY: number;
+  scrollTravel: number;
   focused: boolean;
   track: HTMLElement;
   groupHeight: number;
@@ -51,8 +55,10 @@ interface AnimationPlan {
   origin?: string;
 }
 
+const TRANSITION_DURATION_MS = 500;
+const GEOMETRY_PADDING_PX = 4;
 const TRANSITION_OPTIONS: KeyframeAnimationOptions = {
-  duration: 500,
+  duration: TRANSITION_DURATION_MS,
   easing: 'cubic-bezier(.22,.7,.25,1)',
   fill: 'none',
 };
@@ -62,9 +68,8 @@ function customNumber(style: CSSStyleDeclaration, name: string, fallback: number
   return Number.isFinite(value) ? value : fallback;
 }
 
-function cameraPose(root: HTMLElement): CameraPose {
+function cameraPose(root: HTMLElement, flat = root.classList.contains('is-card-focus')): CameraPose {
   const style = getComputedStyle(root);
-  const flat = root.classList.contains('is-card-focus');
   return {
     rotateX: flat ? 0 : customNumber(style, '--wall-base-rotate-x', 0)
       + customNumber(style, '--wall-drag-rotate-x', 0),
@@ -82,7 +87,40 @@ function sceneTransform(pose: CameraPose, perspective: number) {
   return `translateX(-50%) perspective(${perspective}px) rotateX(${pose.rotateX}deg) rotateY(${pose.rotateY}deg) rotateZ(${pose.rotateZ}deg) scale(${pose.scale})`;
 }
 
-function columnGeometry(column: HTMLElement, previous?: ColumnSnapshot): ColumnGeometry | null {
+function transitionViewBounds(width: number, height: number, from: CameraPose, to: CameraPose) {
+  const radians = Math.PI / 180;
+  const angleX = Math.max(Math.abs(from.rotateX), Math.abs(to.rotateX)) * radians;
+  const angleY = Math.max(Math.abs(from.rotateY), Math.abs(to.rotateY)) * radians;
+  const angleZ = Math.max(Math.abs(from.rotateZ), Math.abs(to.rotateZ)) * radians;
+  const scale = Math.min(from.scale, to.scale);
+  const unbounded = { halfWidth: Infinity, halfHeight: Infinity };
+  if (![angleX, angleY, angleZ, scale, to.perspective].every(Number.isFinite)
+    || Math.max(angleX, angleY, angleZ) >= Math.PI / 2 || scale <= 0 || to.perspective <= 0) return unbounded;
+  const sinX = Math.sin(angleX);
+  const sinY = Math.sin(angleY);
+  const sinZ = Math.sin(angleZ);
+  const halfWidth = width / 2;
+  const halfHeight = height / 2;
+  const denominator = scale * (Math.cos(angleX) * Math.cos(angleY)
+    - (sinY * halfWidth + sinX * halfHeight) / to.perspective);
+  if (denominator <= 0) return unbounded;
+  // The matching transform lists interpolate inside this angle/scale envelope.
+  return {
+    halfWidth: (halfWidth + halfHeight * sinZ) / denominator + GEOMETRY_PADDING_PX,
+    halfHeight: (halfHeight + halfWidth * (sinZ + sinX * sinY)) / denominator + GEOMETRY_PADDING_PX,
+  };
+}
+
+function columnPlacement(column: HTMLElement): ColumnPlacement | null {
+  const width = column.offsetWidth;
+  if (width <= 0) return null;
+  const style = getComputedStyle(column);
+  const x = column.offsetLeft + customNumber(style, '--wall-column-x',
+    customNumber(style, '--wall-column-initial-x', 0));
+  return Number.isFinite(x) ? { x, width } : null;
+}
+
+function columnGeometry(column: HTMLElement, placement: ColumnPlacement, maxPlaybackRate: number, previous?: ColumnSnapshot): ColumnGeometry | null {
   const track = previous?.track.parentElement === column
     ? previous.track
     : column.querySelector<HTMLElement>('.cover-wall__track');
@@ -97,16 +135,13 @@ function columnGeometry(column: HTMLElement, previous?: ColumnSnapshot): ColumnG
     : Array.from(track.querySelectorAll<HTMLElement>('.cover-wall__group'));
   const firstGroup = groups[0];
   if (!firstGroup) return null;
-  const width = column.offsetWidth;
-  if (width <= 0) return null;
+  const { x, width } = placement;
   const focused = column.classList.contains('is-focus-column');
-  const style = getComputedStyle(column);
-  const x = column.offsetLeft + customNumber(style, '--wall-column-x',
-    customNumber(style, '--wall-column-initial-x', 0));
-  const transform = getComputedStyle(track).transform;
+  const trackStyle = getComputedStyle(track);
+  const transform = trackStyle.transform;
   // Position and scrolling phase remain live even when the local row layout is unchanged.
   const trackY = transform === 'none' ? 0 : new DOMMatrix(transform).m42;
-  if (!Number.isFinite(x) || !Number.isFinite(trackY)) return null;
+  if (!Number.isFinite(trackY)) return null;
   const cardsByGroup = reuseNodes
     ? previous.cardsByGroup
     : groups.map(group => Array.from(group.querySelectorAll<HTMLElement>('.cover-card')));
@@ -129,14 +164,19 @@ function columnGeometry(column: HTMLElement, previous?: ColumnSnapshot): ColumnG
     }));
     rowsBySource = new Map(rows.filter(row => row.source).map(row => [row.source, row]));
   }
-  return { x, width, trackY, focused, track, groupHeight, groups, cardsByGroup, rows, rowsBySource };
+  const duration = customNumber(trackStyle, '--column-duration', 0);
+  // Use the permitted rate ceiling, including a speed request not applied by WAAPI yet.
+  const scrollTravel = duration > 0
+    ? groupHeight / duration * maxPlaybackRate * TRANSITION_DURATION_MS
+    : Infinity;
+  return { x, width, trackY, scrollTravel, focused, track, groupHeight, groups, cardsByGroup, rows, rowsBySource };
 }
 
 function intersects(start: number, end: number, minimum: number, maximum: number) {
   return end >= minimum && start <= maximum;
 }
 
-export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllowed: () => boolean) {
+export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllowed: () => boolean, maxPlaybackRate: number) {
   let mounted = false;
   let disposed = false;
   let revision = 0;
@@ -163,7 +203,7 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
       && typeof root.animate === 'function' && typeof DOMMatrix !== 'undefined';
   }
 
-  function capture(clickedCard?: HTMLElement): Snapshot | null {
+  function capture(clickedCard?: HTMLElement, nextFocusWidth?: number): Snapshot | null {
     // Interruptions deliberately reveal canonical geometry before taking the next snapshot.
     cancel();
     const root = wall.value;
@@ -181,12 +221,42 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
       pose: cameraPose(root),
       columns: new Map(),
     };
-    const halfRange = Math.max(snapshot.width, snapshot.height, snapshot.viewportWidth)
-      / Math.min(1, Math.max(0.1, snapshot.pose.scale));
+    const nextPose = cameraPose(root, nextFocusWidth !== undefined);
+    const bounds = transitionViewBounds(snapshot.viewportWidth, snapshot.viewportHeight, snapshot.pose, nextPose);
+    const placements = new Map<HTMLElement, ColumnPlacement>();
     for (const column of scene.querySelectorAll<HTMLElement>('.cover-wall__column')) {
-      const geometry = columnGeometry(column);
-      if (!geometry || !intersects(geometry.x, geometry.x + geometry.width,
-        snapshot.width / 2 - halfRange, snapshot.width / 2 + halfRange)) continue;
+      const placement = columnPlacement(column);
+      if (placement) placements.set(column, placement);
+    }
+    const ordered = [...placements.entries()].sort((left, right) => left[1].x - right[1].x);
+    const centerX = snapshot.width / 2;
+    const nextColumn = clickedCard?.closest<HTMLElement>('.cover-wall__column');
+    let anchor = nextColumn ? placements.get(nextColumn) : undefined;
+    if (nextFocusWidth === undefined) {
+      for (const [, placement] of ordered) {
+        if (!anchor || Math.abs(placement.x + placement.width / 2 - centerX)
+          < Math.abs(anchor.x + anchor.width / 2 - centerX)) anchor = placement;
+      }
+    }
+    const gap = customNumber(getComputedStyle(root), '--wall-gap', 12);
+    const contiguous = ordered.every(([, placement], index) => index === 0
+      || Math.abs(placement.x - ordered[index - 1]![1].x - ordered[index - 1]![1].width - gap) <= GEOMETRY_PADDING_PX);
+    const coversCenter = ordered.length > 0 && ordered[0]![1].x <= centerX
+      && ordered[ordered.length - 1]![1].x + ordered[ordered.length - 1]![1].width >= centerX;
+    // Focus re-centers one anchor and changes at most the old/new focus widths.
+    // If those layout assumptions cannot be established, keep all old columns.
+    let travel = Infinity;
+    if (anchor && contiguous && coversCenter && (nextFocusWidth === undefined
+      || Number.isFinite(nextFocusWidth) && nextFocusWidth > 0)) {
+      const maxWidth = Math.max(nextFocusWidth ?? 0, ...ordered.map(([, placement]) => placement.width));
+      travel = Math.abs(anchor.x + anchor.width / 2 - centerX) + maxWidth * 2 + GEOMETRY_PADDING_PX;
+    }
+    const minimumX = centerX - bounds.halfWidth - travel;
+    const maximumX = centerX + bounds.halfWidth + travel;
+    for (const [column, placement] of placements) {
+      if (!intersects(placement.x, placement.x + placement.width, minimumX, maximumX)) continue;
+      const geometry = columnGeometry(column, placement, maxPlaybackRate);
+      if (!geometry) continue;
       const clickedGroup = clickedCard && column.contains(clickedCard)
         ? clickedCard.closest<HTMLElement>('.cover-wall__group') : null;
       const clickedCycle = clickedGroup ? geometry.groups.indexOf(clickedGroup) : -1;
@@ -225,23 +295,30 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
       from: sceneTransform(snapshot.pose, pose.perspective),
       to: sceneTransform(pose, pose.perspective),
     }];
-    // A generous scene-space range includes tilted edges and motion between endpoints.
-    const halfRange = Math.max(nextWidth, snapshot.height, root.clientWidth)
-      / Math.min(1, Math.max(0.1, Math.min(snapshot.pose.scale, pose.scale)));
-    const minimumX = nextWidth / 2 - halfRange;
-    const maximumX = nextWidth / 2 + halfRange;
-    const minimumY = -snapshot.height;
-    const maximumY = snapshot.height * 2;
+    const bounds = transitionViewBounds(root.clientWidth, root.clientHeight, snapshot.pose, pose);
+    const minimumX = nextWidth / 2 - bounds.halfWidth;
+    const maximumX = nextWidth / 2 + bounds.halfWidth;
+    const centerY = snapshot.height / 2;
     const centerShift = (nextWidth - snapshot.width) / 2;
 
+    // Reject a column's entire swept interval before querying its groups or row geometry.
     // Finish every geometry read before starting WAAPI effects on any element.
     for (const [column, previous] of snapshot.columns) {
       if (!scene.contains(column)) continue;
-      const next = columnGeometry(column, previous);
-      if (!next) continue;
+      const placement = columnPlacement(column);
+      if (!placement) continue;
       const oldX = previous.x + centerShift;
-      if (!intersects(Math.min(oldX, next.x), Math.max(oldX + previous.width, next.x + next.width),
+      if (!intersects(Math.min(oldX, placement.x), Math.max(oldX + previous.width, placement.x + placement.width),
         minimumX, maximumX)) continue;
+      const next = columnGeometry(column, placement, maxPlaybackRate, previous);
+      if (!next) continue;
+      // A track can wrap by one full group while the geometry interpolates. Keep all rows
+      // in that case; a simple velocity margin alone would omit the arriving copies.
+      const mayWrap = !Number.isFinite(next.scrollTravel)
+        || next.trackY - next.scrollTravel <= -next.groupHeight
+        || next.trackY + next.scrollTravel >= 0;
+      const minimumY = mayWrap ? -Infinity : centerY - bounds.halfHeight - next.scrollTravel;
+      const maximumY = mayWrap ? Infinity : centerY + bounds.halfHeight + next.scrollTravel;
       if (oldX !== next.x || previous.width !== next.width) {
         plans.push({
           element: column,
@@ -252,7 +329,6 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllo
       }
       // Match every repeated group with one common cycle shift. Independent nearest-row
       // rounding can skip or overlap visible copies when a short sequence changes height.
-      const centerY = snapshot.height / 2;
       let anchorRow: RowGeometry | undefined;
       let anchorGroup = 0;
       let anchorDistance = Infinity;
