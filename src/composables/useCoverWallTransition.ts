@@ -30,6 +30,7 @@ interface ColumnSnapshot {
   groupHeight: number;
   rows: Map<string, RowGeometry>;
   cards: Set<HTMLElement>;
+  clickedRow?: { source: string; cycle: number };
 }
 
 interface Snapshot {
@@ -139,7 +140,7 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
       && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
   }
 
-  function capture(): Snapshot | null {
+  function capture(clickedCard?: HTMLElement): Snapshot | null {
     // Interruptions deliberately reveal canonical geometry before taking the next snapshot.
     cancel();
     const root = wall.value;
@@ -163,6 +164,9 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
       const geometry = columnGeometry(column);
       if (!geometry || !intersects(geometry.x, geometry.x + geometry.width,
         snapshot.width / 2 - halfRange, snapshot.width / 2 + halfRange)) continue;
+      const clickedGroup = clickedCard && column.contains(clickedCard)
+        ? clickedCard.closest<HTMLElement>('.cover-wall__group') : null;
+      const clickedCycle = clickedGroup ? geometry.groups.indexOf(clickedGroup) : -1;
       snapshot.columns.set(column, {
         x: geometry.x,
         width: geometry.width,
@@ -170,6 +174,10 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
         groupHeight: geometry.groupHeight,
         rows: new Map(geometry.rows.filter(row => row.source).map(row => [row.source, row])),
         cards: new Set(column.querySelectorAll<HTMLElement>('.cover-card')),
+        clickedRow: clickedCycle >= 0 ? {
+          source: clickedCard?.querySelector<HTMLImageElement>('img')?.src ?? '',
+          cycle: clickedCycle,
+        } : undefined,
       });
     }
     captured = snapshot;
@@ -231,6 +239,7 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
       let anchorDistance = Infinity;
       for (const row of next.rows) {
         if (!previous.rows.has(row.source)) continue;
+        if (previous.clickedRow && row.source !== previous.clickedRow.source) continue;
         const group = Math.round((centerY - next.trackY - row.offset - row.height / 2) / next.groupHeight);
         const y = next.trackY + group * next.groupHeight + row.offset + row.height / 2;
         const distance = Math.abs(y - centerY);
@@ -241,9 +250,9 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
         }
       }
       const oldAnchor = anchorRow && previous.rows.get(anchorRow.source);
-      const oldAnchorGroup = oldAnchor
+      const oldAnchorGroup = previous.clickedRow?.cycle ?? (oldAnchor
         ? Math.round((centerY - previous.trackY - oldAnchor.offset - oldAnchor.height / 2) / previous.groupHeight)
-        : anchorGroup;
+        : anchorGroup);
       const cycleShift = oldAnchorGroup - anchorGroup;
       for (const [groupIndex, group] of next.groups.entries()) {
         const groupY = next.trackY + groupIndex * next.groupHeight;

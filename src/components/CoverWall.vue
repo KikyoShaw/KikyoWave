@@ -264,9 +264,9 @@ function scheduleFocusRestore() {
   }, FOCUS_DURATION_MS);
 }
 
-function updateFocus(next: CardFocus | null, onCommit?: () => void, animate = true) {
+function updateFocus(next: CardFocus | null, onCommit?: () => void, animate = true, clickedCard?: HTMLElement) {
   const revision = ++focusRevision;
-  const snapshot = animate ? focusMotion.capture() : null;
+  const snapshot = animate ? focusMotion.capture(clickedCard) : null;
   if (!animate) focusMotion.cancel();
   if (disposed) return;
   if (next && (!props.covers.some(cover => cover.id === next.coverId)
@@ -291,12 +291,13 @@ function exitFocus(animate = true) {
   updateFocus(null, undefined, animate);
 }
 
-function focusCover(cover: Cover, columnId: number) {
+function focusCover(cover: Cover, columnId: number, event: MouseEvent) {
   if (!props.covers.some(item => item.id === cover.id)) return;
   if (!motionColumns.some(column => column.id === columnId)) return;
   cancelDrag();
   clearFocusTimer();
-  updateFocus({ columnId, coverId: cover.id }, () => emit('select', cover));
+  const clickedCard = event.currentTarget instanceof HTMLElement ? event.currentTarget : undefined;
+  updateFocus({ columnId, coverId: cover.id }, () => emit('select', cover), true, clickedCard);
 }
 
 function selectKeyboardCover(cover: Cover) {
@@ -577,7 +578,7 @@ onBeforeUnmount(() => {
                 :style="{ '--wall-card-height': `${column.heights[index]}px` }"
                 tabindex="-1"
                 :aria-label="`选择封面：${cover.title}`"
-                @click="focusCover(cover, column.id)"
+                @click="focusCover(cover, column.id, $event)"
               >
                 <img
                   class="cover-card__image"
