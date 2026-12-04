@@ -50,21 +50,24 @@ const { isDesktop, isMaximized, isMinimized, minimize, toggleMaximize, close } =
 const documentHidden = ref(document.hidden);
 const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)');
 const reducedMotion = ref(motionPreference.matches);
-const paused = computed(() => !motionEnabled.value || documentHidden.value || isMinimized.value || reducedMotion.value);
+const viewMotionAllowed = computed(() => !documentHidden.value && !isMinimized.value && !reducedMotion.value);
+const paused = computed(() => !motionEnabled.value || !viewMotionAllowed.value);
 
 const orderedCovers = computed(() => {
   if (mode.value !== 'familiar') return shuffledCovers.value;
   return [...covers].sort((first, second) => Number(favorites.value.has(second.id)) - Number(favorites.value.has(first.id)) || first.id - second.id);
 });
 
-const visibleCovers = computed(() => {
+const visibleCovers = computed<readonly Cover[]>((previous) => {
   const terms = query.value.normalize('NFKC').trim().toLocaleLowerCase().split(/\s+/u).filter(Boolean);
-  return orderedCovers.value.filter((cover) => {
+  const items = orderedCovers.value.filter((cover) => {
     if (activeView.value === 'favorites' && !favorites.value.has(cover.id)) return false;
     if (!terms.length) return true;
     const text = [cover.title, cover.subtitle, cover.id, String(cover.id).padStart(2, '0'), ...cover.tags].join(' ').toLocaleLowerCase();
     return terms.every((term) => text.includes(term));
   });
+  if (previous && previous.length === items.length && items.every((cover, index) => cover === previous[index])) return previous;
+  return items;
 });
 
 watch(visibleCovers, (items) => {
@@ -150,6 +153,7 @@ onBeforeUnmount(() => {
           :covers="visibleCovers"
           :selected-id="selectedId"
           :paused="paused"
+          :view-motion-allowed="viewMotionAllowed"
           :speed="speed"
           :empty-title="emptyTitle"
           :empty-description="emptyDescription"

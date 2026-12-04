@@ -11,9 +11,11 @@ const props = withDefaults(defineProps<{
   selectedId: number | null;
   paused: boolean;
   speed: number;
+  viewMotionAllowed?: boolean;
   emptyTitle?: string;
   emptyDescription?: string;
 }>(), {
+  viewMotionAllowed: true,
   emptyTitle: '还没有找到这份心动',
   emptyDescription: '换个关键词，或回到全部封面继续漫游。',
 });
@@ -32,8 +34,8 @@ interface ColumnMotion {
   size: number;
   pitch: number;
   groupHeight: number;
-  rowHeights: number[];
-  rowOffsets: number[];
+  rowHeights: readonly number[];
+  rowOffsets: readonly number[];
   duration: number;
   delay: number;
   animation: Animation | null;
@@ -43,9 +45,9 @@ interface WallColumn {
   id: number;
   size: number;
   copyCount: number;
-  heights: number[];
+  heights: readonly number[];
   style: CSSProperties;
-  covers: Cover[];
+  covers: readonly Cover[];
   columnRef: (element: unknown) => void;
   trackRef: (element: unknown) => void;
 }
@@ -76,6 +78,8 @@ const wall = ref<HTMLElement | null>(null);
 const cardSize = ref(Math.min(MAX_CARD_SIZE, Math.max(MIN_CARD_SIZE, DEFAULT_CARD_SIZE)));
 const dimensions = ref({ width: 1600, height: 900 });
 const columns = shallowRef<WallColumn[]>([]);
+const layoutSync = ref(0);
+const playbackRate = computed(() => Number.isFinite(props.speed) ? Math.min(3, Math.max(0.2, props.speed)) : 1);
 const focusedCard = shallowRef<CardFocus | null>(null);
 let focusTimer: ReturnType<typeof setTimeout> | undefined;
 let focusRevision = 0;
@@ -85,6 +89,8 @@ const motionColumns: ColumnMotion[] = [];
 const columnNodes = new Map<number, HTMLElement>();
 const trackNodes = new Map<number, HTMLElement>();
 const phasesToRestore = new Map<number, number>();
+const recycledColumns = new Set<ColumnMotion>();
+const requestedPlaybackRates = new WeakMap<Animation, number>();
 let previousCovers: readonly Cover[] | undefined;
 let nextColumnId = 0;
 let pendingCardSize: number | null = null;
@@ -166,24 +172,31 @@ function coversForOffset(coverOffset: number) {
   return Array.from({ length: layout.value.rowCount }, (_, row) => source[modulo(row + coverOffset, source.length)]!);
 }
 
-function refreshAnimationReferences() {
-  for (const column of motionColumns) {
+function refreshAnimationReferences(targets: Iterable<ColumnMotion> = motionColumns) {
+  for (const column of targets) {
     column.animation = trackNodes.get(column.id)?.getAnimations()[0] ?? null;
   }
 }
 
-function applyPlaybackRate() {
-  refreshAnimationReferences();
-  const speed = Number.isFinite(props.speed) ? Math.min(3, Math.max(0.2, props.speed)) : 1;
-  for (const column of motionColumns) {
+function syncAnimations(layoutChanged: boolean, speedChanged: boolean) {
+  // Recycled tracks keep their nodes; only a layout rebuild needs a full DOM sync.
+  refreshAnimationReferences(layoutChanged ? motionColumns : recycledColumns);
+  const speed = playbackRate.value;
+  for (const column of layoutChanged || speedChanged ? motionColumns : recycledColumns) {
     const animation = column.animation;
     if (!animation) continue;
-    const phase = phasesToRestore.get(column.id);
-    if (phase !== undefined) animation.currentTime = getColumnTime(column, phase);
-    animation.updatePlaybackRate(speed);
-    writeColumnPosition(column);
+    if (layoutChanged) {
+      const phase = phasesToRestore.get(column.id);
+      if (phase !== undefined) animation.currentTime = getColumnTime(column, phase);
+    }
+    // playbackRate can still expose the old value while a previous request is pending.
+    if (requestedPlaybackRates.get(animation) !== speed) {
+      animation.updatePlaybackRate(speed);
+      requestedPlaybackRates.set(animation, speed);
+    }
   }
-  phasesToRestore.clear();
+  if (layoutChanged) phasesToRestore.clear();
+  recycledColumns.clear();
 }
 
 function moveColumns(screenDx: number, screenDy: number) {
@@ -196,21 +209,32 @@ function moveColumns(screenDx: number, screenDy: number) {
   let changedColumns: WallColumn[] | undefined;
 
   for (const [index, column] of motionColumns.entries()) {
+    const wraps = dx === 0 ? 0 : Math.floor((column.x + dx - minimumX) / span);
+    const willFlip = wraps !== 0 && modulo(wraps * motionColumns.length, 2) !== 0;
+    const animation = column.animation;
+    let phase: number | undefined;
+    if ((dy !== 0 || willFlip) && animation) {
+      const time = animation.currentTime;
+      if (typeof time === 'number' && Number.isFinite(time)) {
+        phase = getColumnPhase(column, time);
+        if (dy !== 0) phase = modulo(phase - dy / column.groupHeight, 1);
+      }
+    }
+
     if (dx !== 0) {
       column.x += dx;
-      const wraps = Math.floor((column.x - minimumX) / span);
       if (wraps !== 0) {
         column.x -= wraps * span;
         column.worldColumn = modulo(column.worldColumn - wraps * motionColumns.length, columnCount);
         if (column.id !== focusedCard.value?.columnId) {
           column.coverOffset = Math.floor(column.worldColumn * props.covers.length / columnCount);
         }
-        if (modulo(wraps * motionColumns.length, 2) !== 0) {
-          const time = column.animation?.currentTime;
-          const phase = typeof time === 'number' && Number.isFinite(time) ? getColumnPhase(column, time) : undefined;
+        if (willFlip) {
           column.flowSign = column.flowSign === 1 ? -1 : 1;
-          if (phase !== undefined && column.animation) column.animation.currentTime = getColumnTime(column, phase);
+          // Direction changes reuse the CSSAnimation: commit it before seeking its new time.
+          columnNodes.get(column.id)?.style.setProperty('--column-direction', column.flowSign === 1 ? 'normal' : 'reverse');
         }
+        recycledColumns.add(column);
         changedColumns ??= [...columns.value];
         changedColumns[index] = {
           ...changedColumns[index]!,
@@ -224,18 +248,13 @@ function moveColumns(screenDx: number, screenDy: number) {
       writeColumnPosition(column);
     }
 
-    const animation = column.animation;
-    const time = animation?.currentTime;
-    if (dy !== 0 && animation && typeof time === 'number' && Number.isFinite(time)) {
-      const phase = modulo(getColumnPhase(column, time) - dy / column.groupHeight, 1);
-      animation.currentTime = getColumnTime(column, phase);
-    }
+    if (phase !== undefined && animation) animation.currentTime = getColumnTime(column, phase);
   }
 
   if (changedColumns) columns.value = changedColumns;
 }
 
-const focusMotion = useCoverWallTransition(wall);
+const focusMotion = useCoverWallTransition(wall, () => props.viewMotionAllowed);
 const { onPointerDown, onClickCapture, onFocusIn, isActive: isDragActive, cancelForLayout, cancel: cancelDrag } = useCoverWallDrag({
   wall,
   paused: () => props.paused,
@@ -343,10 +362,12 @@ function resetColumns() {
   if (anchor && previous) {
     const anchorIndex = ordered.indexOf(anchor);
     for (const [index, column] of ordered.entries()) {
-      const time = column.animation?.currentTime;
-      const phase = typeof time === 'number' && Number.isFinite(time)
-        ? getColumnPhase(column, time)
-        : phasesToRestore.get(column.id);
+      // A second pre-flush rebuild must use the phase for the pending layout, not old DOM timing.
+      let phase = phasesToRestore.get(column.id);
+      if (phase === undefined) {
+        const time = column.animation?.currentTime;
+        if (typeof time === 'number' && Number.isFinite(time)) phase = getColumnPhase(column, time);
+      }
       const position = phase === undefined ? undefined : getRowPosition(column, phase, previous.centerY);
       reusable.set(index - anchorIndex, { column, position });
     }
@@ -356,7 +377,9 @@ function resetColumns() {
   previousCovers = props.covers;
   previousLayout = next;
   phasesToRestore.clear();
+  recycledColumns.clear();
   motionColumns.length = 0;
+  layoutSync.value += 1;
   if (props.covers.length === 0) {
     columns.value = [];
     return;
@@ -374,6 +397,11 @@ function resetColumns() {
   const anchorFlowSign = anchor?.flowSign ?? -1;
   const firstOffset = Math.ceil((-BUFFER_COLUMNS * pitch - anchorX) / pitch);
   const extraWidth = next.focusSize - baseSize;
+  const baseGroupHeight = rowCount * (baseSize + gap);
+  // Keep the same repeated nodes on both sides of a focus transition.
+  const copyCount = Math.ceil((next.sceneHeight + gap) / baseGroupHeight) + 1;
+  const baseHeights: readonly number[] = Array.from({ length: rowCount }, () => baseSize);
+  const baseRowOffsets: readonly number[] = Array.from({ length: rowCount }, (_, row) => row * (baseSize + gap));
   columns.value = Array.from({ length: columnCount + BUFFER_COLUMNS * 2 }, (_, index) => {
     const offset = firstOffset + index;
     const saved = reusable.get(offset);
@@ -384,16 +412,20 @@ function resetColumns() {
     const worldColumn = anchorWorldColumn + offset;
     const coverOffset = saved?.column.coverOffset ?? Math.floor(worldColumn * props.covers.length / columnCount);
     const covers = coversForOffset(coverOffset);
-    const heights = covers.map(cover => isFocused && cover.id === focus?.coverId ? size : baseSize);
-    const rowOffsets: number[] = [];
-    let groupHeight = 0;
-    for (const height of heights) {
-      rowOffsets.push(groupHeight);
-      groupHeight += height + gap;
+    const heights: readonly number[] = isFocused
+      ? covers.map(cover => cover.id === focus?.coverId ? size : baseSize)
+      : baseHeights;
+    let rowOffsets: readonly number[] = baseRowOffsets;
+    let groupHeight = baseGroupHeight;
+    if (isFocused) {
+      const offsets: number[] = [];
+      groupHeight = 0;
+      for (const height of heights) {
+        offsets.push(groupHeight);
+        groupHeight += height + gap;
+      }
+      rowOffsets = offsets;
     }
-    // Keep the same repeated nodes on both sides of a focus transition.
-    const baseGroupHeight = rowCount * (baseSize + gap);
-    const copyCount = Math.ceil((next.sceneHeight + gap) / baseGroupHeight) + 1;
     const flowSign: ColumnMotion['flowSign'] = modulo(offset, 2) === 0
       ? anchorFlowSign
       : anchorFlowSign === 1 ? -1 : 1;
@@ -438,6 +470,8 @@ function resetColumns() {
     column.delay = delay;
     column.animation = null;
     motionColumns.push(column);
+    // Update reused nodes once; new nodes start at --wall-column-initial-x.
+    writeColumnPosition(column);
     return {
       id,
       size,
@@ -451,11 +485,10 @@ function resetColumns() {
         '--column-direction': flowSign === 1 ? 'normal' : 'reverse',
         '--wall-column-initial-x': `${column.x}px`,
       } as CSSProperties,
-      covers: coversForOffset(column.coverOffset),
+      covers,
       columnRef: (element: unknown) => {
         if (element instanceof HTMLElement) {
           columnNodes.set(id, element);
-          writeColumnPosition(column);
         } else {
           columnNodes.delete(id);
         }
@@ -469,7 +502,9 @@ function resetColumns() {
 }
 
 watch([layout, () => props.covers], resetColumns, { immediate: true });
-watch([columns, () => props.speed], applyPlaybackRate, { flush: 'post' });
+watch([layoutSync, playbackRate, columns], ([revision, speed], [previousRevision, previousSpeed]) => {
+  syncAnimations(revision !== previousRevision, speed !== previousSpeed);
+}, { flush: 'post' });
 watch(() => props.selectedId, id => {
   if (focusedCard.value && id !== focusedCard.value.coverId) exitFocus();
 });
@@ -521,7 +556,6 @@ onMounted(() => {
     if (entry) updateDimensions(entry.contentRect.width, entry.contentRect.height);
   });
   resizeObserver.observe(element);
-  applyPlaybackRate();
 });
 
 onBeforeUnmount(() => {
@@ -539,6 +573,7 @@ onBeforeUnmount(() => {
   trackNodes.clear();
   motionColumns.length = 0;
   phasesToRestore.clear();
+  recycledColumns.clear();
 });
 </script>
 

@@ -1,4 +1,4 @@
-import { onBeforeUnmount, onMounted, type Ref } from 'vue';
+import { onBeforeUnmount, onMounted, watch, type Ref } from 'vue';
 
 interface CameraPose {
   rotateX: number;
@@ -111,7 +111,7 @@ function intersects(start: number, end: number, minimum: number, maximum: number
   return end >= minimum && start <= maximum;
 }
 
-export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
+export function useCoverWallTransition(wall: Ref<HTMLElement | null>, motionAllowed: () => boolean) {
   let mounted = false;
   let disposed = false;
   let revision = 0;
@@ -134,10 +134,8 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
   }
 
   function canAnimate(root: HTMLElement | null): root is HTMLElement {
-    return mounted && !disposed && root !== null && root.isConnected
-      && !document.hidden && typeof root.animate === 'function'
-      && typeof DOMMatrix !== 'undefined'
-      && !window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+    return mounted && !disposed && motionAllowed() && root !== null && root.isConnected
+      && typeof root.animate === 'function' && typeof DOMMatrix !== 'undefined';
   }
 
   function capture(clickedCard?: HTMLElement): Snapshot | null {
@@ -307,6 +305,10 @@ export function useCoverWallTransition(wall: Ref<HTMLElement | null>) {
       }
     }
   }
+
+  watch(motionAllowed, (allowed) => {
+    if (!allowed) cancel();
+  }, { flush: 'sync' });
 
   onMounted(() => { mounted = true; });
   onBeforeUnmount(() => {
